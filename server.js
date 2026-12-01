@@ -10,8 +10,47 @@ import { google } from 'googleapis'
 import admin from 'firebase-admin'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
+const LOCAL_CREDENTIALS_DIR = path.resolve(ROOT, '..')
 // .env.local é usado somente no ambiente local. Na Vercel, use Environment Variables.
-if (process.env.VERCEL !== '1') dotenv.config({ path: path.join(ROOT, '.env.local') })
+if (process.env.VERCEL !== '1') {
+  dotenv.config({ path: path.join(ROOT, '.env.local') })
+
+  // Credenciais locais ficam um nível acima do projeto, fora do repositório.
+  // Variáveis já definidas no ambiente/.env.local têm prioridade.
+  const readJsonFile = filename => {
+    const fullPath = path.join(LOCAL_CREDENTIALS_DIR, filename)
+    if (!fs.existsSync(fullPath)) return null
+    return JSON.parse(fs.readFileSync(fullPath, 'utf8'))
+  }
+
+  try {
+    const oauthFile = readJsonFile('google-oauth-client.json')
+    const oauthConfig = oauthFile?.web || oauthFile?.installed || oauthFile
+    if (oauthConfig) {
+      process.env.GOOGLE_CLIENT_ID ||= oauthConfig.client_id || ''
+      process.env.GOOGLE_CLIENT_SECRET ||= oauthConfig.client_secret || ''
+      process.env.GOOGLE_REDIRECT_URI ||= oauthConfig.redirect_uris?.[0] || ''
+    }
+  } catch (error) {
+    console.error('Não foi possível ler google-oauth-client.json:', error.message)
+  }
+
+  try {
+    const firebaseAccount = readJsonFile('firebase-admin.json')
+    if (firebaseAccount) process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||= JSON.stringify(firebaseAccount)
+  } catch (error) {
+    console.error('Não foi possível ler firebase-admin.json:', error.message)
+  }
+
+  try {
+    const keyPath = path.join(LOCAL_CREDENTIALS_DIR, 'google-token-encryption-key.txt')
+    if (!process.env.GOOGLE_TOKEN_ENCRYPTION_KEY && fs.existsSync(keyPath)) {
+      process.env.GOOGLE_TOKEN_ENCRYPTION_KEY = fs.readFileSync(keyPath, 'utf8').trim()
+    }
+  } catch (error) {
+    console.error('Não foi possível ler google-token-encryption-key.txt:', error.message)
+  }
+}
 
 const app = express()
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } })
