@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { jsPDF } from 'jspdf'
+import QRCode from 'qrcode'
 import {
   LayoutDashboard, Package, ShoppingCart, ClipboardList, Users, BarChart3, Search, Bell,
   Plus, ScanBarcode, LogOut, Menu, X, TrendingUp, AlertTriangle, Wallet,
@@ -87,6 +88,7 @@ export default function App() {
   const [search,setSearch] = useState('')
   const [pickerOpen,setPickerOpen] = useState(false)
   const [toast,setToast] = useState('')
+  const [catalogProgress,setCatalogProgress] = useState<{current:number;total:number}|null>(null)
   const [cart,setCart] = useState<OrderItem[]>([])
   const [scanTarget,setScanTarget] = useState<'product'|'cart'>('product')
   const [paymentOrder,setPaymentOrder] = useState<Order|null>(null)
@@ -652,92 +654,166 @@ export default function App() {
       .filter(p=>Number(p.stock)>0)
       .sort((a,b)=>(a.category||'').localeCompare(b.category||'','pt-BR')||a.name.localeCompare(b.name,'pt-BR'))
     if(!availableProducts.length){notify('Não há produtos com estoque disponível para incluir no catálogo.');return}
-    const pdf=new jsPDF({orientation:'portrait',unit:'mm',format:'a4'})
-    const pageW=210,pageH=297,margin=14,gap=7
-    const brown:[number,number,number]=[91,58,43]
-    const muted:[number,number,number]=[145,119,104]
-    const cream:[number,number,number]=[250,244,238]
-    const gold:[number,number,number]=[190,145,111]
-    const columns=3
-    const cardGap=5
-    const cardW=(pageW-margin*2-cardGap*(columns-1))/columns
-    const cardH=103
-    const startY=56
-    const rowGap=5
-    const cardsPerPage=6
-    const dateText=new Date().toLocaleDateString('pt-BR')
-    const token=await auth.currentUser?.getIdToken()
-    const imageCache=new Map<string,string|null>()
-    const resolveDriveId=(p:Product)=>{
-      if(p.driveFileId)return p.driveFileId
-      const url=String(p.image||'')
-      return url.match(/[?&]id=([a-zA-Z0-9_-]+)/)?.[1] || url.match(/\/d\/([a-zA-Z0-9_-]+)/)?.[1] || ''
+    if(catalogProgress)return
+
+    // Reserva o destino durante o clique para funcionar também no PWA instalado.
+    const fallbackWindow=window.open('about:blank','_blank')
+    setCatalogProgress({current:0,total:availableProducts.length})
+
+    try {
+      const pdf=new jsPDF({orientation:'portrait',unit:'mm',format:'a4'})
+      const pageW=210,pageH=297,margin=14
+      const brown:[number,number,number]=[91,58,43]
+      const muted:[number,number,number]=[145,119,104]
+      const cream:[number,number,number]=[250,244,238]
+      const gold:[number,number,number]=[190,145,111]
+      const columns=3,cardGap=5
+      const cardW=(pageW-margin*2-cardGap*(columns-1))/columns
+      const cardH=103,startY=56,rowGap=5,cardsPerPage=6
+      const dateText=new Date().toLocaleDateString('pt-BR')
+      const token=await getAdminToken()
+      const batchSize=4
+      let completed=0
+
+      const resolveDriveId=(p:Product)=>{
+        if(p.driveFileId)return p.driveFileId
+        const url=String(p.image||'')
+        return url.match(/[?&]id=([a-zA-Z0-9_-]+)/)?.[1] || url.match(/\/d\/([a-zA-Z0-9_-]+)/)?.[1] || ''
+      }
+
+      const loadProductImage=async(fileId:string)=>{
+        if(!fileId)return null
+        // Uma tentativa adicional ajuda em falhas transitórias de rede/Drive.
+        for(let attempt=0;attempt<2;attempt++){
+          let bitmap:ImageBitmap|undefined
+          try{
+            const response=await fetch(`/api/drive/image/${encodeURIComponent(fileId)}`,{
+              headers:{Authorization:`Bearer ${token}`},
+              cache:'force-cache'
+            })
+            if(!response.ok){
+              const detail=await response.text().catch(()=> '')
+              if(attempt===0&&(response.status===429||response.status>=500))continue
+              throw new Error(`API de imagem (${response.status}) ${detail.slice(0,120)}`)
+            }
+            const blob=await response.blob()
+            if(!blob.type.startsWith('image/'))throw new Error(`Arquivo inválido recebido do Drive (${blob.type||'sem tipo'}).`)
+            bitmap=await createImageBitmap(blob)
+            const maxSide=1000
+            const ratio=Math.min(1,maxSide/Math.max(bitmap.width,bitmap.height))
+            const canvas=document.createElement('canvas')
+            canvas.width=Math.max(1,Math.round(bitmap.width*ratio))
+            canvas.height=Math.max(1,Math.round(bitmap.height*ratio))
+            const context=canvas.getContext('2d')
+            if(!context)throw new Error('Não foi possível preparar a imagem.')
+            context.fillStyle='#ffffff'
+            context.fillRect(0,0,canvas.width,canvas.height)
+            context.drawImage(bitmap,0,0,canvas.width,canvas.height)
+            const dataUrl=canvas.toDataURL('image/jpeg',0.72)
+            return dataUrl
+          }catch(error){
+            if(attempt===1){
+              console.warn('Foto não incluída no catálogo:',fileId,error)
+              return null
+            }
+          }finally{
+            bitmap?.close()
+          }
+        }
+        return null
+      }
+
+      const drawHeader=(page:number)=>{
+        pdf.setFillColor(...cream);pdf.rect(0,0,pageW,43,'F')
+        pdf.setFillColor(...brown);pdf.rect(0,0,5,pageH,'F')
+        pdf.setTextColor(...brown);pdf.setFont('helvetica','bold');pdf.setFontSize(22);pdf.text('DOCE CACAU',margin,18)
+        pdf.setFont('helvetica','normal');pdf.setFontSize(9);pdf.setTextColor(...muted);pdf.text('CHOCOLATES DISPONÍVEIS',margin,25)
+        pdf.setFont('helvetica','bold');pdf.setFontSize(12);pdf.setTextColor(...brown);pdf.text('CATÁLOGO DE PRODUTOS',margin,37)
+        pdf.setFont('helvetica','normal');pdf.setFontSize(8);pdf.setTextColor(...muted);pdf.text(`Atualizado em ${dateText}`,pageW-margin,18,{align:'right'});pdf.text('Consulte disponibilidade antes de finalizar seu pedido.',pageW-margin,25,{align:'right'})
+        pdf.setDrawColor(...gold);pdf.setLineWidth(.35);pdf.line(margin,45,pageW-margin,45)
+        pdf.setFontSize(8);pdf.setTextColor(...muted);pdf.text(`${availableProducts.length} produto(s) disponível(is)`,margin,51);pdf.text(`Página ${page}`,pageW-margin,51,{align:'right'})
+      }
+      const drawFooter=()=>{
+        pdf.setDrawColor(232,218,207);pdf.line(margin,pageH-14,pageW-margin,pageH-14)
+        pdf.setFont('helvetica','normal');pdf.setFontSize(7);pdf.setTextColor(...muted)
+        pdf.text('Doce Cacau · Catálogo gerado automaticamente pelo estoque da loja',pageW/2,pageH-9,{align:'center'})
+      }
+
+      // Busca até quatro fotos simultaneamente. Isso reduz o tempo sem abrir
+      // dezenas de requisições e sem manter todas as imagens na memória.
+      for(let batchStart=0;batchStart<availableProducts.length;batchStart+=batchSize){
+        const batch=availableProducts.slice(batchStart,batchStart+batchSize)
+        const images=await Promise.all(batch.map(p=>loadProductImage(resolveDriveId(p))))
+        for(let batchIndex=0;batchIndex<batch.length;batchIndex++){
+          const index=batchStart+batchIndex
+          const p=batch[batchIndex]
+          const image=images[batchIndex]
+          const page=Math.floor(index/cardsPerPage)+1,local=index%cardsPerPage
+          if(local===0){if(index>0)pdf.addPage();drawHeader(page)}
+          const col=local%columns,row=Math.floor(local/columns)
+          const x=margin+col*(cardW+cardGap),y=startY+row*(cardH+rowGap)
+          pdf.setFillColor(255,253,250);pdf.setDrawColor(232,218,207);pdf.setLineWidth(.3)
+          pdf.roundedRect(x,y,cardW,cardH,2.5,2.5,'FD')
+          const imageX=x+2.5,imageY=y+2.5,imageW=cardW-5,imageH=75
+          pdf.setFillColor(...cream);pdf.roundedRect(imageX,imageY,imageW,imageH,1.8,1.8,'F')
+          if(image){
+            try{
+              const dims=pdf.getImageProperties(image)
+              const scale=Math.min(imageW/dims.width,imageH/dims.height)
+              const fittedW=dims.width*scale,fittedH=dims.height*scale
+              pdf.addImage(image,'JPEG',imageX+(imageW-fittedW)/2,imageY+(imageH-fittedH)/2,fittedW,fittedH,`product-${p.id}`,'FAST')
+            }catch(error){
+              console.warn('Não foi possível inserir imagem no PDF:',p.id,error)
+              pdf.setFont('helvetica','normal');pdf.setFontSize(6);pdf.setTextColor(...muted)
+              pdf.text('FOTO INDISPONÍVEL',imageX+imageW/2,imageY+imageH/2,{align:'center'})
+            }
+          }else{
+            pdf.setFont('helvetica','normal');pdf.setFontSize(6);pdf.setTextColor(...muted)
+            pdf.text('FOTO INDISPONÍVEL',imageX+imageW/2,imageY+imageH/2,{align:'center'})
+          }
+          const titleY=y+82
+          pdf.setFont('helvetica','bold');pdf.setFontSize(7);pdf.setTextColor(...brown)
+          const name=pdf.splitTextToSize(p.name||'Produto',cardW-7).slice(0,1)
+          pdf.text(name,x+3.5,titleY)
+          const meta=[p.brand,p.category].filter(Boolean).join(' · ')
+          pdf.setFont('helvetica','normal');pdf.setFontSize(5.5);pdf.setTextColor(...muted)
+          if(meta)pdf.text(pdf.splitTextToSize(meta,cardW-7).slice(0,1),x+3.5,y+89)
+          pdf.setFont('helvetica','bold');pdf.setFontSize(8);pdf.setTextColor(...brown);pdf.text(money(p.price),x+3.5,y+98)
+          pdf.setFont('helvetica','normal');pdf.setFontSize(5.5);pdf.setTextColor(83,126,91);pdf.text('DISPONÍVEL',x+cardW-3.5,y+98,{align:'right'})
+          completed++
+          setCatalogProgress({current:completed,total:availableProducts.length})
+        }
+      }
+
+      drawFooter()
+      const filename=`doce-cacau-catalogo-${new Date().toISOString().slice(0,10)}.pdf`
+      const blob=pdf.output('blob')
+      // Não chamar navigator.share aqui: após a geração assíncrona do PDF,
+      // o navegador/PWA perde a autorização do gesto original do usuário.
+      // A janela foi reservada no clique inicial e recebe o PDF pronto.
+      const objectUrl=URL.createObjectURL(blob)
+      if(fallbackWindow&&!fallbackWindow.closed){
+        fallbackWindow.location.href=objectUrl
+      }else{
+        const link=document.createElement('a')
+        link.href=objectUrl
+        link.download=filename
+        link.target='_blank'
+        link.rel='noopener'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+      }
+      window.setTimeout(()=>URL.revokeObjectURL(objectUrl),5*60*1000)
+      notify('Catálogo gerado. O PDF foi aberto; use as opções do visualizador para salvar ou compartilhar.')
+    }catch(error){
+      if(fallbackWindow&&!fallbackWindow.closed)fallbackWindow.close()
+      console.error('Falha ao gerar catálogo PDF:',error)
+      const detail=error instanceof Error?error.message:String(error)
+      notify(`Falha ao gerar catálogo: ${detail.slice(0,150)}`)
+    }finally{
+      setCatalogProgress(null)
     }
-    const loadProductImage=async(fileId:string)=>{
-      if(!fileId)return null
-      if(imageCache.has(fileId))return imageCache.get(fileId)??null
-      try{
-        if(!token)throw new Error('Sessão não encontrada. Faça login novamente.')
-        const response=await fetch(`/api/drive/image/${encodeURIComponent(fileId)}`,{headers:{Authorization:`Bearer ${token}`}})
-        if(!response.ok){const detail=await response.text().catch(()=> '');throw new Error(`API de imagem (${response.status}) ${detail.slice(0,160)}`)}
-        const blob=await response.blob()
-        if(!blob.type.startsWith('image/'))throw new Error(`O Drive retornou um arquivo inválido (${blob.type||'sem tipo'}).`)
-        // jsPDF não interpreta WEBP de forma consistente. Convertemos qualquer
-        // formato de imagem recebido do Drive para JPEG antes de inserir no PDF.
-        const bitmap=await createImageBitmap(blob)
-        const canvas=document.createElement('canvas')
-        canvas.width=bitmap.width
-        canvas.height=bitmap.height
-        const context=canvas.getContext('2d')
-        if(!context)throw new Error('Não foi possível preparar a imagem para o catálogo.')
-        context.fillStyle='#ffffff'
-        context.fillRect(0,0,canvas.width,canvas.height)
-        context.drawImage(bitmap,0,0)
-        bitmap.close()
-        const dataUrl=canvas.toDataURL('image/jpeg',0.9)
-        imageCache.set(fileId,dataUrl);return dataUrl
-      }catch(error){console.warn('Foto não incluída no catálogo:',fileId,error);imageCache.set(fileId,null);return null}
-    }
-    const drawHeader=(page:number)=>{
-      pdf.setFillColor(...cream);pdf.rect(0,0,pageW,43,'F')
-      pdf.setFillColor(...brown);pdf.rect(0,0,5,pageH,'F')
-      pdf.setTextColor(...brown);pdf.setFont('helvetica','bold');pdf.setFontSize(22);pdf.text('DOCE CACAU',margin,18)
-      pdf.setFont('helvetica','normal');pdf.setFontSize(9);pdf.setTextColor(...muted);pdf.text('CHOCOLATES DISPONÍVEIS',margin,25)
-      pdf.setFont('helvetica','bold');pdf.setFontSize(12);pdf.setTextColor(...brown);pdf.text('CATÁLOGO DE PRODUTOS',margin,37)
-      pdf.setFont('helvetica','normal');pdf.setFontSize(8);pdf.setTextColor(...muted);pdf.text(`Atualizado em ${dateText}`,pageW-margin,18,{align:'right'});pdf.text('Consulte disponibilidade antes de finalizar seu pedido.',pageW-margin,25,{align:'right'})
-      pdf.setDrawColor(...gold);pdf.setLineWidth(.35);pdf.line(margin,45,pageW-margin,45)
-      pdf.setFontSize(8);pdf.setTextColor(...muted);pdf.text(`${availableProducts.length} produto(s) disponível(is)`,margin,51);pdf.text(`Página ${page}`,pageW-margin,51,{align:'right'})
-    }
-    const drawFooter=()=>{pdf.setDrawColor(232,218,207);pdf.line(margin,pageH-14,pageW-margin,pageH-14);pdf.setFont('helvetica','normal');pdf.setFontSize(7);pdf.setTextColor(...muted);pdf.text('Doce Cacau · Catálogo gerado automaticamente pelo estoque da loja',pageW/2,pageH-9,{align:'center'})}
-    for(let index=0;index<availableProducts.length;index++){
-      const p=availableProducts[index]
-      const page=Math.floor(index/cardsPerPage)+1,local=index%cardsPerPage
-      if(local===0){if(index>0)pdf.addPage();drawHeader(page)}
-      const col=local%columns,row=Math.floor(local/columns),x=margin+col*(cardW+cardGap),y=startY+row*(cardH+rowGap)
-      pdf.setFillColor(255,253,250);pdf.setDrawColor(232,218,207);pdf.setLineWidth(.3);pdf.roundedRect(x,y,cardW,cardH,2.5,2.5,'FD')
-      // Cartão vertical: a foto ocupa quase toda a área superior, ideal para
-      // fotografias feitas com o celular na posição vertical.
-      const imageX=x+2.5,imageY=y+2.5,imageW=cardW-5,imageH=75
-      pdf.setFillColor(...cream);pdf.roundedRect(imageX,imageY,imageW,imageH,1.8,1.8,'F')
-      const image=await loadProductImage(resolveDriveId(p))
-      if(image){try{
-        const dims=pdf.getImageProperties(image)
-        const scale=Math.min(imageW/dims.width,imageH/dims.height)
-        const fittedW=dims.width*scale,fittedH=dims.height*scale
-        pdf.addImage(image,'JPEG',imageX+(imageW-fittedW)/2,imageY+(imageH-fittedH)/2,fittedW,fittedH,`product-${p.id}`,'FAST')
-      }catch(error){console.warn('Não foi possível inserir imagem no PDF:',p.id,error);pdf.setFont('helvetica','normal');pdf.setFontSize(6);pdf.setTextColor(...muted);pdf.text('FOTO INDISPONÍVEL',imageX+imageW/2,imageY+imageH/2,{align:'center'})}}
-      else{pdf.setFont('helvetica','normal');pdf.setFontSize(6);pdf.setTextColor(...muted);pdf.text('FOTO INDISPONÍVEL',imageX+imageW/2,imageY+imageH/2,{align:'center'})}
-      const titleY=y+82
-      pdf.setFont('helvetica','bold');pdf.setFontSize(7);pdf.setTextColor(...brown)
-      const name=pdf.splitTextToSize(p.name||'Produto',cardW-7).slice(0,1);pdf.text(name,x+3.5,titleY)
-      const meta=[p.brand,p.category].filter(Boolean).join(' · ')
-      pdf.setFont('helvetica','normal');pdf.setFontSize(5.5);pdf.setTextColor(...muted)
-      if(meta)pdf.text(pdf.splitTextToSize(meta,cardW-7).slice(0,1),x+3.5,y+89)
-      pdf.setFont('helvetica','bold');pdf.setFontSize(8);pdf.setTextColor(...brown);pdf.text(money(p.price),x+3.5,y+98)
-      pdf.setFont('helvetica','normal');pdf.setFontSize(5.5);pdf.setTextColor(83,126,91);pdf.text('DISPONÍVEL',x+cardW-3.5,y+98,{align:'right'})
-    }
-    drawFooter();pdf.save(`doce-cacau-catalogo-${new Date().toISOString().slice(0,10)}.pdf`)
-    notify(`Catálogo gerado com ${availableProducts.length} produto(s) em estoque.`)
   }
 
   function exportReportCsv(){
@@ -894,7 +970,7 @@ export default function App() {
     <main className="main"><header className="topbar"><button className="icon-btn menu-toggle" onClick={()=>setMobileOpen(true)}><Menu/></button><div><span className="eyebrow">DOCE CACAU /</span><b>{nav.find(n=>n.id===page)?.label}</b></div><div className="top-actions">{logged&&<button className={`push-toggle ${pushEnabled?'enabled':''}`} onClick={()=>void activatePushNotifications()} disabled={pushBusy||pushEnabled} title={pushEnabled?'Notificações ativadas neste dispositivo':'Ativar notificações de novos pedidos'}><Bell size={17}/>{pushBusy?'Ativando...':pushEnabled?'Notificações ativadas':'Ativar notificações'}</button>}<div className="avatar" title={user.name}>{user.name.slice(0,1).toUpperCase()}</div></div></header>
     <section className="content">
       {page==='dashboard'&&<><div className="welcome"><div><span className="eyebrow">{new Date().toLocaleDateString('pt-BR',{weekday:'long'}).toLocaleUpperCase('pt-BR')} • DOCE CACAU</span><h1>Olá, {user.name.split(' ')[0]}! <span>☕</span></h1><p>Veja como está a sua chocolateria hoje.</p></div><button className="primary" onClick={()=>setPage('pos')}><Plus size={18}/> Nova venda</button></div><div className="stats-grid"><Stat icon={<Wallet/>} label="Vendas do mês" value={money(monthTotal)} hint={`${monthOrders.length} pedidos registrados`}/><Stat icon={<ClipboardList/>} label="Reservas pendentes" value={String(data.orders.filter(o=>o.deliveryStatus==='Reservado'&&!o.isCanceled).length)} hint="Aguardando retirada"/><Stat icon={<TrendingUp/>} label="A receber" value={money(unpaid)} hint="Saldo de pedidos em aberto"/><Stat icon={<Package/>} label="Produtos cadastrados" value={String(activeProducts.length)} hint={`${low.length} com estoque baixo`}/></div><div className="dashboard-grid"><div className="panel"><div className="panel-title"><div><h2>Movimentações recentes</h2><p>Últimas atividades registradas</p></div><button className="text-btn" onClick={()=>setPage('stock')}>Ver estoque</button></div>{data.movements.slice(0,6).length?data.movements.slice(0,6).map(m=><div className="activity" key={m.id}><span className="activity-icon"><Package size={17}/></span><div><b>{m.productName}</b><small>{m.detail} · {m.user}</small></div><strong className={m.type==='Entrada'?'positive':''}>{m.type==='Entrada'?'+':'−'}{m.quantity}</strong></div>):<Empty text="As movimentações aparecerão aqui quando você cadastrar produtos e registrar vendas."/>}</div><div className="panel"><div className="panel-title"><div><h2>Atenção ao estoque</h2><p>Produtos no limite mínimo</p></div><AlertTriangle size={19} className="warning-text"/></div>{low.length?low.slice(0,6).map(p=><div className="stock-alert" key={p.id}><div><b>{p.name}</b><small>Mínimo: {p.minStock} unidades</small></div><span className="badge danger">{p.stock} un.</span></div>):<Empty text="Nenhum produto com estoque baixo."/>}</div></div><div className="panel"><div className="panel-title"><div><h2>Reservas recentes</h2><p>Pedidos aguardando retirada</p></div><button className="text-btn" onClick={()=>setPage('orders')}>Ver todas</button></div><OrderTable orders={data.orders.filter(o=>o.deliveryStatus==='Reservado'&&!o.isCanceled).slice(0,5)} onChange={changeOrder} onPay={setPaymentOrder} onEdit={setOrderEditor} onCancel={setCancelTarget} onDetails={setOrderDetails}/></div></>}
-      {page==='products'&&<><PageHeading title="Produtos" desc="Cadastre e organize os chocolates da sua loja." action={<div className="products-heading-actions"><button className="secondary" onClick={exportProductCatalogPdf}><FileText size={17}/> Catálogo</button><button className="primary" onClick={()=>openProduct()}><Plus size={18}/> Novo produto</button></div>}/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar por nome, categoria ou código..." value={search} onChange={e=>setSearch(e.target.value)}/></div><button className="secondary" onClick={()=>{setScanTarget('product');setScannerOpen(true)}}><ScanBarcode size={18}/> Ler código</button></div><div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Código de barras</th><th>Categoria</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>{filteredProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.updatedByName||p.createdByName||'Responsável não identificado'}</small></td><td>{p.barcode||'—'}</td><td>{p.category}</td><td>{money(p.cost)}</td><td><b>{money(p.price)}</b></td><td><span className={`badge ${p.stock<=p.minStock?'danger':'success'}`}>{p.stock} un.</span></td><td><button className="icon-btn" onClick={()=>openProduct(p)}><Pencil size={16}/></button></td></tr>)}</tbody></table>{!filteredProducts.length&&<Empty text="Nenhum produto cadastrado. Comece adicionando seu primeiro chocolate."/>}</div></div>{archivedProducts.length>0&&<div className="panel table-panel"><div className="panel-title"><div><h2>Produtos arquivados</h2><p>{archivedProducts.length} produto(s) sem estoque há mais de 90 dias. Histórico preservado.</p></div></div><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Arquivado em</th><th>Último estoque</th><th>Ação</th></tr></thead><tbody>{archivedProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.category}</small></td><td>{(p as any).archivedAt?new Date((p as any).archivedAt).toLocaleDateString('pt-BR'):'—'}</td><td>{p.stock} un.</td><td><button className="secondary small" onClick={async()=>{try{if(db){await setDoc(doc(db,'stores','doce-cacau','products',p.id),{archived:false,archivedAt:null,archiveReason:null,outOfStockSince:p.stock>0?null:new Date().toISOString()},{merge:true})}else{await persist({...data,products:data.products.map(x=>x.id===p.id?({...x,archived:false,archivedAt:null,outOfStockSince:x.stock>0?undefined:new Date().toISOString()} as Product):x)})}notify('Produto reativado com sucesso.')}catch(e){notify('Não foi possível reativar: '+(e as Error).message)}}}>Reativar produto</button></td></tr>)}</tbody></table></div></div>}</>}
+      {page==='products'&&<><PageHeading title="Produtos" desc="Cadastre e organize os chocolates da sua loja." action={<div className="products-heading-actions"><button className="secondary" onClick={()=>void exportProductCatalogPdf()} disabled={!!catalogProgress}><FileText size={17}/> {catalogProgress?`Gerando ${catalogProgress.current}/${catalogProgress.total}`:'Catálogo'}</button><button className="primary" onClick={()=>openProduct()}><Plus size={18}/> Novo produto</button></div>}/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar por nome, categoria ou código..." value={search} onChange={e=>setSearch(e.target.value)}/></div><button className="secondary" onClick={()=>{setScanTarget('product');setScannerOpen(true)}}><ScanBarcode size={18}/> Ler código</button></div><div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Código de barras</th><th>Categoria</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>{filteredProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.updatedByName||p.createdByName||'Responsável não identificado'}</small></td><td>{p.barcode||'—'}</td><td>{p.category}</td><td>{money(p.cost)}</td><td><b>{money(p.price)}</b></td><td><span className={`badge ${p.stock<=p.minStock?'danger':'success'}`}>{p.stock} un.</span></td><td><button className="icon-btn" onClick={()=>openProduct(p)}><Pencil size={16}/></button></td></tr>)}</tbody></table>{!filteredProducts.length&&<Empty text="Nenhum produto cadastrado. Comece adicionando seu primeiro chocolate."/>}</div></div>{archivedProducts.length>0&&<div className="panel table-panel"><div className="panel-title"><div><h2>Produtos arquivados</h2><p>{archivedProducts.length} produto(s) sem estoque há mais de 90 dias. Histórico preservado.</p></div></div><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Arquivado em</th><th>Último estoque</th><th>Ação</th></tr></thead><tbody>{archivedProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.category}</small></td><td>{(p as any).archivedAt?new Date((p as any).archivedAt).toLocaleDateString('pt-BR'):'—'}</td><td>{p.stock} un.</td><td><button className="secondary small" onClick={async()=>{try{if(db){await setDoc(doc(db,'stores','doce-cacau','products',p.id),{archived:false,archivedAt:null,archiveReason:null,outOfStockSince:p.stock>0?null:new Date().toISOString()},{merge:true})}else{await persist({...data,products:data.products.map(x=>x.id===p.id?({...x,archived:false,archivedAt:null,outOfStockSince:x.stock>0?undefined:new Date().toISOString()} as Product):x)})}notify('Produto reativado com sucesso.')}catch(e){notify('Não foi possível reativar: '+(e as Error).message)}}}>Reativar produto</button></td></tr>)}</tbody></table></div></div>}</>}
       {page==='pos'&&<><PageHeading title="Frente de caixa" desc="Registre vendas e reservas de forma rápida."/><div className="pos-layout"><div className="panel"><div className="panel-title"><div><h2>Adicionar produtos</h2><p>Busque pelo nome ou leia um código de barras.</p></div><div className="pos-actions"><button className="secondary" onClick={()=>setPickerOpen(v=>!v)}><Package size={18}/>{pickerOpen?'Ocultar produtos':'Ver produtos'}</button><button className="secondary" onClick={()=>{setScanTarget('cart');setScannerOpen(true)}}><ScanBarcode size={18}/> Câmera</button></div></div><div className="product-search-area"><div className="search"><Search/><input placeholder="Toque para buscar ou digite o produto..." value={search} onFocus={()=>setPickerOpen(true)} onChange={e=>{setSearch(e.target.value);setPickerOpen(true)}}/></div><div className={`product-picker ${pickerOpen?'open':''}`}>{activeProducts.filter(p=>(p.name+' '+p.barcode).toLowerCase().includes(search.toLowerCase())).map(p=><button className="picker-item" key={p.id} onClick={()=>addToCart(p)} disabled={p.stock<=0}><span className="product-thumb">🍫</span><span><b>{p.name}</b><small>{p.stock} disponíveis</small></span><strong>{money(p.price)}</strong><Plus size={17}/></button>)}</div></div></div><div className="panel cart-panel"><div className="panel-title"><div><h2>Seu pedido</h2><p>{cart.reduce((s,i)=>s+i.quantity,0)} itens no carrinho</p></div><button className="text-btn" onClick={()=>setCart([])}>Limpar</button></div>{cart.map(i=><div className="cart-item" key={i.productId}><div><b>{i.name}</b><small>{money(i.unitPrice)} cada</small></div><div className="qty"><button onClick={()=>setCart(c=>c.flatMap(x=>x.productId!==i.productId?[x]:x.quantity>1?[{...x,quantity:x.quantity-1}]:[]))}><Minus size={13}/></button><b>{i.quantity}</b><button onClick={()=>setCart(c=>c.map(x=>x.productId===i.productId?{...x,quantity:x.quantity+1}:x))}><Plus size={13}/></button></div><strong>{money(i.quantity*i.unitPrice)}</strong></div>)}{!cart.length&&<Empty text="Adicione produtos para iniciar a venda."/>}<div className="cart-total"><span>Total</span><strong>{money(total)}</strong></div><button className="primary full" disabled={!cart.length} onClick={()=>setModal('order')}>Continuar pedido</button></div></div></>}
       {page==='orders'&&<><PageHeading title="Vendas e reservas" desc="Acompanhe pagamentos, retiradas e responsáveis."/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar cliente, vendedor ou pedido..." value={search} onChange={e=>setSearch(e.target.value)}/></div><div className="filter-count">{data.orders.length} pedidos</div></div><div className="panel table-panel"><OrderTable orders={filteredOrders} onChange={changeOrder} onPay={setPaymentOrder} onEdit={setOrderEditor} onCancel={setCancelTarget} onDetails={setOrderDetails}/></div></>}
       {page==='stock'&&<><PageHeading title="Controle de estoque" desc="Entradas, saídas e histórico de movimentações."/>
@@ -1009,7 +1085,7 @@ export default function App() {
             <span className="catalog-option-icon"><FileText size={23}/></span>
             <h2>Catálogo em PDF</h2>
             <p>Gere e baixe um arquivo PDF com fotos, nomes, categorias e preços dos produtos que possuem estoque disponível. Ideal para enviar pelo WhatsApp ou compartilhar com clientes.</p>
-            <button className="primary" onClick={()=>void exportProductCatalogPdf()}><FileText size={17}/> Baixar catálogo PDF</button>
+            <button className="primary" onClick={()=>void exportProductCatalogPdf()} disabled={!!catalogProgress}><FileText size={17}/> {catalogProgress?`Gerando catálogo ${catalogProgress.current}/${catalogProgress.total}`:'Baixar catálogo PDF'}</button>{catalogProgress&&<p role="status" aria-live="polite">Preparando PDF: {catalogProgress.current} de {catalogProgress.total} produtos. Mantenha o aplicativo aberto até concluir.</p>}
           </div>
           <div className="panel catalog-option-card">
             <span className="catalog-option-icon"><Store size={23}/></span>
@@ -1053,7 +1129,7 @@ export default function App() {
     {modal==='product'&&<ProductForm product={editing} onClose={()=>setModal(null)} onSave={saveProduct} onScan={()=>{setScanTarget('product');setScannerOpen(true)}} scannedBarcode={scannedBarcode} onLookup={lookupBarcode} notify={notify}/>}
     {scannerOpen&&<Scanner onClose={()=>setScannerOpen(false)} onScan={findBarcode}/>}
     {modal==='stock'&&editing&&<StockForm product={editing} onClose={()=>setModal(null)} onSave={adjustStock}/>}
-    {modal==='order'&&<OrderForm total={total} onClose={()=>setModal(null)} onSave={finishOrder}/>}
+    {modal==='order'&&<OrderForm total={total} pixSettings={lojaSettings} onClose={()=>setModal(null)} onSave={finishOrder}/>}
     {paymentOrder&&<PaymentForm order={paymentOrder} onClose={()=>setPaymentOrder(null)} onSave={registerPayment}/>}
     {orderEditor&&<OrderEditForm order={orderEditor} products={activeProducts} onClose={()=>setOrderEditor(null)} onSave={patch=>saveOrderEdit(orderEditor,patch)}/>}
     {orderDetails&&<OrderDetails order={orderDetails} onClose={()=>setOrderDetails(null)}/>}
@@ -1138,8 +1214,38 @@ function StockForm({product,onClose,onSave}:{product:Product;onClose:()=>void;on
  const [qty,setQty]=useState(1);const [detail,setDetail]=useState('Reposição de mercadoria')
  return <Modal title={`Movimentar estoque · ${product.name}`} onClose={onClose}><div className="form-grid"><label>Tipo<select id="stock-type"><option value="in">Entrada</option><option value="out">Saída / perda</option></select></label><label>Quantidade<input type="number" min="1" value={qty} onChange={e=>setQty(Math.max(1,Number(e.target.value)))}/></label><label className="span-2">Observação<input value={detail} onChange={e=>setDetail(e.target.value)}/></label></div><div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" onClick={()=>{const type=(document.getElementById('stock-type') as HTMLSelectElement).value;onSave(product,type==='in'?qty:-qty,detail)}}>Confirmar</button></div></Modal>
 }
-function OrderForm({total,onClose,onSave}:{total:number;onClose:()=>void;onSave:(s:'Reservado'|'Entregue',p:'Pago'|'A pagar'|'Parcial',c:string,ph:string,paid:number,method:PaymentRecord['method'],pick:string,n:string,discount:number)=>void}){
+function pixCrc16(payload:string){let crc=0xffff;for(let i=0;i<payload.length;i++){crc^=payload.charCodeAt(i)<<8;for(let j=0;j<8;j++)crc=(crc&0x8000)?((crc<<1)^0x1021):(crc<<1);crc&=0xffff}return crc.toString(16).toUpperCase().padStart(4,'0')}
+function pixTlv(id:string,value:string){return id+String(value.length).padStart(2,'0')+value}
+function cleanPixText(value:string,max:number){return value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-zA-Z0-9 .,-]/g,'').trim().slice(0,max)}
+function buildPosPixPayload(key:string,holder:string,city:string,amount:number,txid:string){
+ const merchant=pixTlv('00','br.gov.bcb.pix')+pixTlv('01',key.trim())
+ const additional=pixTlv('05',txid.slice(0,25)||'***')
+ const body=pixTlv('00','01')+pixTlv('01','12')+pixTlv('26',merchant)+pixTlv('52','0000')+pixTlv('53','986')+pixTlv('54',amount.toFixed(2))+pixTlv('58','BR')+pixTlv('59',cleanPixText(holder,25)||'DOCE CACAU')+pixTlv('60',cleanPixText(city,15)||'SAO LUIS')+pixTlv('62',additional)+'6304'
+ return body+pixCrc16(body)
+}
+function OrderForm({total,pixSettings,onClose,onSave}:{total:number;pixSettings:LojaVirtualSettings;onClose:()=>void;onSave:(s:'Reservado'|'Entregue',p:'Pago'|'A pagar'|'Parcial',c:string,ph:string,paid:number,method:PaymentRecord['method'],pick:string,n:string,discount:number)=>void}){
  const [customer,setCustomer]=useState('');const [phone,setPhone]=useState('');const [status,setStatus]=useState<'Reservado'|'Entregue'>('Entregue');const [payment,setPayment]=useState<'Pago'|'A pagar'|'Parcial'>('Pago');const [discount,setDiscount]=useState(0);const finalTotal=Math.max(0,total-Math.min(total,Math.max(0,discount)));const [paid,setPaid]=useState(total);const [method,setMethod]=useState<PaymentRecord['method']>('Pix');const [pickup,setPickup]=useState('');const [notes,setNotes]=useState('')
+ const [pixQr,setPixQr]=useState('');const [pixPayloadValue,setPixPayloadValue]=useState('');const [pixError,setPixError]=useState('');const [copied,setCopied]=useState(false)
+ const pixAmount=payment==='Pago'?finalTotal:payment==='Parcial'?Math.min(finalTotal,Math.max(0,paid)):0
+ const pixEnabled=payment!=='A pagar'&&method==='Pix'&&pixAmount>0
  useEffect(()=>{if(payment==='Pago')setPaid(finalTotal);else if(paid>finalTotal)setPaid(finalTotal)},[finalTotal,payment])
- return <Modal title="Finalizar pedido" onClose={onClose}><div className="form-grid"><label className="span-2">Nome do cliente<input value={customer} onChange={e=>setCustomer(e.target.value)} placeholder="Opcional"/></label><label className="span-2">Telefone<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(00) 00000-0000"/></label><label className="span-2">Desconto (R$)<CurrencyInput value={discount} max={total} onChange={setDiscount}/></label><label>Status da entrega<select value={status} onChange={e=>setStatus(e.target.value as 'Reservado'|'Entregue')}><option>Entregue</option><option>Reservado</option></select></label><label>Pagamento<select value={payment} onChange={e=>{const v=e.target.value as typeof payment;setPayment(v);setPaid(v==='Pago'?finalTotal:0)}}><option>Pago</option><option>A pagar</option><option>Parcial</option></select></label>{payment!=='A pagar'&&<><label className="span-2">Forma de pagamento<select value={method} onChange={e=>setMethod(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label>{payment==='Parcial'&&<label className="span-2">Valor já pago<CurrencyInput value={paid} max={finalTotal} onChange={setPaid}/></label>}</>}<label>Retirada prevista<input type="date" value={pickup} onChange={e=>setPickup(e.target.value)}/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)}/></label></div><div className="order-total"><span>Subtotal</span><strong>{money(total)}</strong></div>{discount>0&&<div className="order-total"><span>Desconto</span><strong>− {money(Math.min(total,discount))}</strong></div>}<div className="order-total"><span>Total com desconto</span><strong>{money(finalTotal)}</strong></div><div className="modal-actions"><button className="secondary" onClick={onClose}>Voltar</button><button className="primary" disabled={payment==='Parcial'&&(paid<=0||paid>=finalTotal)} onClick={()=>onSave(status,payment,customer,phone,payment==='Pago'?finalTotal:payment==='Parcial'?Math.min(finalTotal,Math.max(0,paid)):0,method,pickup,notes,Math.min(total,Math.max(0,discount)))}>Confirmar pedido</button></div></Modal>
+ useEffect(()=>{
+   let active=true
+   setPixQr('');setPixPayloadValue('');setPixError('');setCopied(false)
+   if(!pixEnabled)return
+   if(!pixSettings.pixKey?.trim()||!pixSettings.pixHolder?.trim()||!pixSettings.pixCity?.trim()){
+     setPixError('Configure a chave Pix, o titular e a cidade em Loja virtual > Dados para recebimento via Pix.')
+     return
+   }
+   const payload=buildPosPixPayload(pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity,pixAmount,`DC${Date.now().toString(36).toUpperCase()}`)
+   setPixPayloadValue(payload)
+   QRCode.toDataURL(payload,{width:260,margin:2,errorCorrectionLevel:'M',color:{dark:'#43291f',light:'#FFFFFF'}})
+     .then(url=>{if(active)setPixQr(url)})
+     .catch(error=>{if(active)setPixError(error instanceof Error?error.message:'Não foi possível gerar o QR Code Pix.')})
+   return()=>{active=false}
+ },[pixEnabled,pixAmount,pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity])
+ return <Modal title="Finalizar pedido" onClose={onClose}><div className="form-grid"><label className="span-2">Nome do cliente<input value={customer} onChange={e=>setCustomer(e.target.value)} placeholder="Opcional"/></label><label className="span-2">Telefone<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(00) 00000-0000"/></label><label className="span-2">Desconto (R$)<CurrencyInput value={discount} max={total} onChange={setDiscount}/></label><label>Status da entrega<select value={status} onChange={e=>setStatus(e.target.value as 'Reservado'|'Entregue')}><option>Entregue</option><option>Reservado</option></select></label><label>Pagamento<select value={payment} onChange={e=>{const v=e.target.value as typeof payment;setPayment(v);setPaid(v==='Pago'?finalTotal:0)}}><option>Pago</option><option>A pagar</option><option>Parcial</option></select></label>{payment!=='A pagar'&&<><label className="span-2">Forma de pagamento<select value={method} onChange={e=>setMethod(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label>{payment==='Parcial'&&<label className="span-2">Valor já pago<CurrencyInput value={paid} max={finalTotal} onChange={setPaid}/></label>}</>}<label>Retirada prevista<input type="date" value={pickup} onChange={e=>setPickup(e.target.value)}/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)}/></label></div>
+ <div className="order-total"><span>Subtotal</span><strong>{money(total)}</strong></div>{discount>0&&<div className="order-total"><span>Desconto</span><strong>− {money(Math.min(total,discount))}</strong></div>}<div className="order-total"><span>Total com desconto</span><strong>{money(finalTotal)}</strong></div>
+ {pixEnabled&&<section style={{marginTop:18,padding:16,border:'1px solid #e8d9cb',borderRadius:14,background:'#fffaf5',textAlign:'center'}}><h3 style={{margin:'0 0 6px',color:'#43291f'}}>Pagamento via Pix</h3><p style={{margin:'0 0 12px',fontSize:13,color:'#806f62'}}>Peça ao cliente para apontar a câmera do celular para o QR Code.</p>{pixQr?<img src={pixQr} alt="QR Code Pix da venda" style={{display:'block',width:220,height:220,objectFit:'contain',margin:'0 auto 10px',background:'#fff',padding:8,borderRadius:8}}/>:pixError?<p role="alert" style={{color:'#a33',fontSize:12}}>{pixError}</p>:<p style={{fontSize:12,color:'#806f62'}}>Gerando QR Code...</p>}<strong style={{display:'block',fontSize:22,color:'#43291f',marginBottom:10}}>{money(pixAmount)}</strong><button type="button" className="secondary" disabled={!pixPayloadValue} onClick={()=>{void navigator.clipboard.writeText(pixPayloadValue).then(()=>setCopied(true)).catch(()=>setPixError('Não foi possível copiar o Pix neste dispositivo.'))}}>{copied?'Pix Copia e Cola copiado':'Copiar Pix Copia e Cola'}</button><p style={{margin:'10px 0 0',fontSize:11,color:'#806f62'}}>A venda só será registrada quando você confirmar abaixo. Confira o recebimento no aplicativo do banco.</p></section>}
+ <div className="modal-actions"><button className="secondary" onClick={onClose}>Voltar</button><button className="primary" disabled={(payment==='Parcial'&&(paid<=0||paid>=finalTotal))||(pixEnabled&&(!pixQr||!!pixError))} onClick={()=>onSave(status,payment,customer,phone,payment==='Pago'?finalTotal:payment==='Parcial'?Math.min(finalTotal,Math.max(0,paid)):0,method,pickup,notes,Math.min(total,Math.max(0,discount)))}>{pixEnabled?'Confirmar recebimento e venda':'Confirmar pedido'}</button></div></Modal>
 }
