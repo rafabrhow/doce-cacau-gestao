@@ -607,6 +607,74 @@ app.post('/api/loja/rascunhos/:token/comprovante', upload.single('proof'), async
   }
 })
 
+// Exclusão definitiva de produto somente quando não houver estoque nem histórico vinculado.
+app.delete('/api/admin/products/:id', requireUser, async (req, res) => {
+  try {
+    const productId = String(req.params.id || '').trim()
+    if (!/^[a-zA-Z0-9_-]{1,150}$/.test(productId)) return res.status(400).json({ error: 'Identificador do produto inválido.' })
+    if (req.body?.confirm !== true) return res.status(400).json({ error: 'Confirmação explícita obrigatória.' })
+    const db = admin.firestore()
+    const root = 'stores/doce-cacau'
+    const productRef = db.doc(`${root}/products/${productId}`)
+    const [productSnap, batchSnap, purchaseSnap, orderSnap, movementSnap, publicOrderSnap, draftSnap] = await Promise.all([
+      productRef.get(),
+      db.collection(`${root}/stock_batches`).where('productId', '==', productId).get(),
+      db.collection(`${root}/stock_purchases`).get(),
+      db.collection(`${root}/orders`).get(),
+      db.collection(`${root}/stock_movements`).where('productId', '==', productId).get(),
+      db.collection(`${root}/public_orders`).get(),
+      db.collection(`${root}/public_order_drafts`).get()
+    ])
+    if (!productSnap.exists) return res.status(404).json({ error: 'Produto não encontrado.' })
+    const product = productSnap.data()
+    const stock = Number(product.stock || 0)
+    if (!Number.isFinite(stock) || stock !== 0) return res.status(409).json({ error: `Não é possível excluir: o produto ainda possui ${Number.isFinite(stock) ? stock : 'um saldo inválido'} unidade(s) em estoque.` })
+    const purchaseLinks = purchaseSnap.docs.filter(d => (Array.isArray(d.data().items) ? d.data().items : []).some(i => String(i.productId || '') === productId))
+    const orderLinks = orderSnap.docs.filter(d => (Array.isArray(d.data().items) ? d.data().items : []).some(i => String(i.productId || '') === productId))
+    const publicLinks = publicOrderSnap.docs.filter(d => (Array.isArray(d.data().items) ? d.data().items : []).some(i => String(i.productId || '') === productId))
+    const draftLinks = draftSnap.docs.filter(d => (Array.isArray(d.data().items) ? d.data().items : []).some(i => String(i.productId || '') === productId))
+    const references = []
+    if (batchSnap.size) references.push(`${batchSnap.size} lote(s) de estoque`)
+    if (purchaseLinks.length) references.push(`${purchaseLinks.length} compra(s)`)
+    if (orderLinks.length) references.push(`${orderLinks.length} venda(s), inclusive estornadas`)
+    if (movementSnap.size) references.push(`${movementSnap.size} movimentação(ões)`)
+    if (publicLinks.length) references.push(`${publicLinks.length} pedido(s) da loja virtual`)
+    if (draftLinks.length) references.push(`${draftLinks.length} pedido(s) em rascunho`)
+    if (references.length) return res.status(409).json({ error: `Não é possível excluir este produto porque ele possui histórico vinculado: ${references.join(', ')}. Para preservar o histórico e o rastreio FIFO, arquive o produto em vez de excluí-lo.` })
+
+    await db.runTransaction(async tx => {
+      const current = await tx.get(productRef)
+      if (!current.exists) throw new Error('O produto já foi excluído ou não existe mais.')
+      const currentData = current.data()
+      const currentStock = Number(currentData.stock ?? 0)
+      if (!Number.isFinite(currentStock) || currentStock !== 0) throw new Error('O estoque foi alterado durante a operação. Atualize a tela e tente novamente.')
+
+      // Revalida todo o histórico dentro da transação. Assim, uma compra, venda,
+      // pedido ou movimentação criada após a checagem inicial impede a exclusão.
+      const [batchesNow, purchasesNow, ordersNow, movementsNow, publicOrdersNow, draftsNow] = await Promise.all([
+        tx.get(db.collection(`${root}/stock_batches`).where('productId', '==', productId)),
+        tx.get(db.collection(`${root}/stock_purchases`)),
+        tx.get(db.collection(`${root}/orders`)),
+        tx.get(db.collection(`${root}/stock_movements`).where('productId', '==', productId)),
+        tx.get(db.collection(`${root}/public_orders`)),
+        tx.get(db.collection(`${root}/public_order_drafts`))
+      ])
+      const hasProductItem = snap => snap.docs.some(doc =>
+        (Array.isArray(doc.data().items) ? doc.data().items : []).some(item => String(item.productId || '') === productId)
+      )
+      if (!batchesNow.empty || !movementsNow.empty || hasProductItem(purchasesNow) || hasProductItem(ordersNow) || hasProductItem(publicOrdersNow) || hasProductItem(draftsNow)) {
+        throw new Error('O produto possui histórico ou movimentação vinculada. Atualize a tela e arquive o produto em vez de excluí-lo.')
+      }
+      tx.delete(productRef)
+    })
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ ok: true, deleted: true })
+  } catch (error) {
+    console.error('Exclusão de produto:', error)
+    res.status(409).json({ error: error.message || 'Não foi possível excluir o produto.' })
+  }
+})
+
 // Registro seguro do dispositivo autenticado para receber notificações administrativas.
 app.post('/api/admin/push-token', requireUser, async (req, res) => {
   try {
@@ -622,6 +690,119 @@ app.post('/api/admin/push-token', requireUser, async (req, res) => {
   } catch (error) {
     console.error('Registro token push:', error)
     res.status(500).json({ error: 'Não foi possível registrar as notificações neste dispositivo.' })
+  }
+})
+
+
+// Limpeza administrativa conjunta de dados de teste. A operação só remove
+// vendas cujas alocações FIFO apontam integralmente para lotes de compras Teste.
+app.post('/api/admin/cleanup-test-data', requireUser, async (req, res) => {
+  try {
+    if (req.body?.confirm !== true) return res.status(400).json({ error: 'Confirmação explícita obrigatória.' })
+    const db = admin.firestore()
+    const root = 'stores/doce-cacau'
+    const [purchaseSnap, batchSnap, orderSnap, movementSnap] = await Promise.all([
+      db.collection(`${root}/stock_purchases`).get(),
+      db.collection(`${root}/stock_batches`).get(),
+      db.collection(`${root}/orders`).get(),
+      db.collection(`${root}/stock_movements`).get()
+    ])
+    const testPurchases = purchaseSnap.docs.filter(d => /^teste\b/i.test(String(d.data().supplier || '').trim()))
+    if (!testPurchases.length) return res.json({ deletedPurchases: 0, deletedOrders: 0, deletedBatches: 0, deletedMovements: 0 })
+    const purchaseIds = new Set(testPurchases.map(d => d.id))
+    const purchaseItems = testPurchases.flatMap(d => (Array.isArray(d.data().items) ? d.data().items : []).map(item => ({ ...item, purchaseId: d.id })))
+    const targetBatchIds = new Set(purchaseItems.map(i => String(i.batchId || '')).filter(Boolean))
+    if (!targetBatchIds.size) throw new Error('As compras de teste não possuem identificadores de lotes. Nenhum dado foi alterado.')
+    const batches = batchSnap.docs.filter(d => targetBatchIds.has(d.id))
+    if (batches.length !== targetBatchIds.size) throw new Error('Um ou mais lotes das compras de teste não foram localizados. Nenhum dado foi alterado.')
+    for (const b of batches) if (!purchaseIds.has(String(b.data().purchaseId || ''))) throw new Error(`O lote ${b.id} não pertence às compras de teste selecionadas. Operação bloqueada.`)
+
+    const linkedOrders = []
+    const restoreByBatch = new Map()
+    const restoreByProduct = new Map()
+    for (const orderDoc of orderSnap.docs) {
+      const order = orderDoc.data()
+      const items = Array.isArray(order.items) ? order.items : []
+      const allocations = items.flatMap(item => Array.isArray(item.lotAllocations) ? item.lotAllocations : [])
+      if (!allocations.some(a => targetBatchIds.has(String(a.batchId)))) continue
+      if (!items.length || items.some(item => !Array.isArray(item.lotAllocations) || !item.lotAllocations.length || item.lotAllocations.some(a => !targetBatchIds.has(String(a.batchId))))) {
+        throw new Error(`A venda ${orderDoc.id.slice(0, 8)} contém item sem alocação de teste exclusiva ou usa lote de outra origem. Nenhum dado foi alterado.`)
+      }
+      const orderQtyByProduct = new Map()
+      for (const item of items) {
+        const pid = String(item.productId || '')
+        const qty = Number(item.quantity)
+        if (!pid || !Number.isInteger(qty) || qty <= 0) throw new Error(`A venda ${orderDoc.id.slice(0, 8)} contém item inválido.`)
+        orderQtyByProduct.set(pid, (orderQtyByProduct.get(pid) || 0) + qty)
+        const allocTotal = item.lotAllocations.reduce((sum, a) => sum + Number(a.quantity || 0), 0)
+        if (allocTotal !== qty || item.lotAllocations.some(a => !Number.isInteger(Number(a.quantity)) || Number(a.quantity) <= 0)) throw new Error(`As alocações FIFO da venda ${orderDoc.id.slice(0, 8)} não conferem com as quantidades.`)
+        if (order.isCanceled !== true) for (const a of item.lotAllocations) {
+          const bid = String(a.batchId)
+          restoreByBatch.set(bid, (restoreByBatch.get(bid) || 0) + Number(a.quantity))
+          restoreByProduct.set(pid, (restoreByProduct.get(pid) || 0) + Number(a.quantity))
+        }
+      }
+      linkedOrders.push(orderDoc)
+    }
+    // Não pode haver uso dos lotes por vendas fora do conjunto identificado.
+    const linkedIds = new Set(linkedOrders.map(d => d.id))
+    for (const orderDoc of orderSnap.docs) {
+      const order = orderDoc.data()
+      const usesTarget = (order.items || []).some(item => (item.lotAllocations || []).some(a => targetBatchIds.has(String(a.batchId))))
+      if (usesTarget && !linkedIds.has(orderDoc.id)) throw new Error('Foi encontrada uma venda vinculada a lote de teste que não pôde ser classificada com segurança.')
+    }
+    const purchaseQtyByProduct = new Map()
+    for (const item of purchaseItems) {
+      const pid = String(item.productId || ''), qty = Number(item.quantity)
+      if (!pid || !Number.isInteger(qty) || qty <= 0) throw new Error('Uma compra de teste contém item inválido.')
+      purchaseQtyByProduct.set(pid, (purchaseQtyByProduct.get(pid) || 0) + qty)
+    }
+    const productIds = new Set([...purchaseQtyByProduct.keys(), ...restoreByProduct.keys()])
+    const productRefs = [...productIds].map(id => db.doc(`${root}/products/${id}`))
+    const batchRefs = batches.map(d => d.ref)
+    const movementDeletes = movementSnap.docs.filter(d => {
+      const m = d.data()
+      if (purchaseIds.has(String(m.purchaseId || ''))) return true
+      const detail = String(m.detail || '')
+      return m.type === 'Entrada' && testPurchases.some(p => detail.startsWith(`Compra ${p.id.slice(0, 7)}`))
+    })
+    // Movimentos de venda do PDV não carregam orderId no modelo atual; não os
+    // apagamos por aproximação (data/produto/quantidade poderia atingir venda real).
+    const writeCount = testPurchases.length + linkedOrders.length + batchRefs.length + movementDeletes.length + productRefs.length
+    if (writeCount > 450) throw new Error('A limpeza excede o limite seguro de operações em uma única transação. Solicite uma revisão antes de continuar.')
+
+    await db.runTransaction(async tx => {
+      const refs = [...productRefs, ...batchRefs, ...testPurchases.map(d => d.ref), ...linkedOrders.map(d => d.ref), ...movementDeletes.map(d => d.ref)]
+      const snaps = []
+      for (const ref of refs) snaps.push(await tx.get(ref))
+      const offsetProducts = 0
+      const productSnaps = snaps.slice(offsetProducts, offsetProducts + productRefs.length)
+      const batchOffset = productRefs.length
+      const batchSnaps = snaps.slice(batchOffset, batchOffset + batchRefs.length)
+      productSnaps.forEach((snap, index) => { if (!snap.exists) throw new Error(`Produto ${productRefs[index].id} não encontrado. Nenhum dado foi alterado.`) })
+      batchSnaps.forEach((snap, index) => { if (!snap.exists || !purchaseIds.has(String(snap.data()?.purchaseId || ''))) throw new Error(`Lote ${batchRefs[index].id} mudou durante a operação. Nenhum dado foi alterado.`) })
+      productSnaps.forEach((snap, index) => {
+        const pid = productRefs[index].id
+        const product = snap.data()
+        const nextStock = Number(product.stock || 0) + (restoreByProduct.get(pid) || 0) - (purchaseQtyByProduct.get(pid) || 0)
+        if (!Number.isFinite(nextStock) || nextStock < 0) throw new Error(`O saldo de ${product.name || pid} ficaria inválido. Nenhum dado foi alterado.`)
+        const oldIds = Array.isArray(product.stockBatchIds) ? product.stockBatchIds : []
+        tx.update(productRefs[index], { stock: nextStock, stockBatchIds: oldIds.filter(id => !targetBatchIds.has(String(id))), outOfStockSince: nextStock > 0 ? null : product.outOfStockSince || new Date().toISOString(), updatedAt: admin.firestore.FieldValue.serverTimestamp() })
+      })
+      // Revalidar documentos-alvo antes de excluir.
+      let cursor = productRefs.length + batchRefs.length
+      for (const d of testPurchases) { const snap = snaps[cursor++]; if (!snap.exists || !/^teste\b/i.test(String(snap.data()?.supplier || '').trim())) throw new Error('Uma compra deixou de ser identificada como teste.') }
+      for (const d of linkedOrders) { const snap = snaps[cursor++]; if (!snap.exists) throw new Error('Uma venda vinculada já foi alterada.') }
+      for (const d of movementDeletes) { const snap = snaps[cursor++]; if (snap.exists) tx.delete(d.ref) }
+      testPurchases.forEach(d => tx.delete(d.ref))
+      linkedOrders.forEach(d => tx.delete(d.ref))
+      batchRefs.forEach(ref => tx.delete(ref))
+    })
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ ok: true, deletedPurchases: testPurchases.length, deletedOrders: linkedOrders.length, deletedBatches: batches.length, deletedMovements: movementDeletes.length, note: 'Movimentos de saída do PDV foram preservados porque o modelo não registra o ID da venda nesses movimentos; eles não foram apagados por aproximação.' })
+  } catch (error) {
+    console.error('Limpeza de dados de teste:', error)
+    res.status(400).json({ error: error.message || 'Não foi possível limpar os dados de teste.' })
   }
 })
 
@@ -679,6 +860,166 @@ app.get('/api/loja/admin/comprovante/:token', requireUser, async (req, res) => {
   }
 })
 
+
+// Estorno administrativo de pedido aprovado da Loja Virtual.
+// Toda a operação usa Firebase Admin para não depender das regras do cliente.
+app.post('/api/loja/admin/pedidos/:token/estornar', requireUser, async (req, res) => {
+  try {
+    const token = String(req.params.token || '')
+    if (!/^[a-f0-9-]{32,36}$/i.test(token)) return res.status(400).json({ error: 'Identificador do pedido inválido.' })
+    const reason = String(req.body.reason || '').trim().slice(0, 300)
+    if (!reason) return res.status(400).json({ error: 'Informe o motivo do estorno.' })
+
+    const db = admin.firestore()
+    const orderId = `web-${token}`
+    const orderRef = db.doc(`stores/doce-cacau/orders/${orderId}`)
+    const publicRef = db.doc(`stores/doce-cacau/public_orders/${token}`)
+    const memberSnap = await db.doc(`stores/doce-cacau/users/${req.user.uid}`).get()
+    const operatorName = String(memberSnap.data()?.name || req.user.name || 'Equipe Doce Cacau')
+    const now = new Date().toISOString()
+
+    await db.runTransaction(async tx => {
+      const orderSnap = await tx.get(orderRef)
+      const publicSnap = await tx.get(publicRef)
+      if (!orderSnap.exists) throw new Error('Venda da loja virtual não encontrada.')
+      if (!publicSnap.exists) throw new Error('Pedido original da loja virtual não encontrado.')
+      const order = orderSnap.data()
+      const publicOrder = publicSnap.data()
+      if (order.source !== 'loja_virtual' || order.id !== orderId) throw new Error('A venda não corresponde a um pedido da loja virtual.')
+      if (order.isCanceled === true) throw new Error('Este pedido já foi estornado.')
+      if (publicOrder.internalOrderId !== orderId || publicOrder.status !== 'aprovado') throw new Error('O pedido original não está aprovado ou não está vinculado a esta venda.')
+
+      const items = Array.isArray(order.items) ? order.items : []
+      if (!items.length) throw new Error('A venda não possui itens para devolver.')
+
+      const quantities = new Map()
+      for (const item of items) {
+        const productId = String(item.productId || '')
+        const quantity = Number(item.quantity)
+        if (!productId || !Number.isInteger(quantity) || quantity <= 0) throw new Error('Há um item inválido na venda.')
+        quantities.set(productId, (quantities.get(productId) || 0) + quantity)
+      }
+
+      const productEntries = [...quantities.entries()].map(([id, quantity]) => ({
+        id, quantity, ref: db.doc(`stores/doce-cacau/products/${id}`)
+      }))
+      const productSnaps = []
+      for (const entry of productEntries) productSnaps.push(await tx.get(entry.ref))
+      productSnaps.forEach((snap, index) => {
+        if (!snap.exists) throw new Error(`Produto não encontrado: ${productEntries[index].id}.`)
+      })
+
+      const batchQuantities = new Map()
+      const batchProducts = new Map()
+      const legacyItems = []
+      for (const item of items) {
+        const productId = String(item.productId || '')
+        const quantity = Number(item.quantity)
+        const allocations = Array.isArray(item.lotAllocations) ? item.lotAllocations : []
+        if (!allocations.length) {
+          legacyItems.push(item)
+          continue
+        }
+        let allocatedForItem = 0
+        for (const allocation of allocations) {
+          const batchId = String(allocation.batchId || '')
+          const allocatedQuantity = Number(allocation.quantity)
+          if (!batchId || !Number.isInteger(allocatedQuantity) || allocatedQuantity <= 0) throw new Error('Há uma alocação FIFO inválida na venda.')
+          if (batchProducts.has(batchId) && batchProducts.get(batchId) !== productId) throw new Error('Um mesmo lote FIFO aparece vinculado a produtos diferentes. Estorno bloqueado.')
+          batchProducts.set(batchId, productId)
+          batchQuantities.set(batchId, (batchQuantities.get(batchId) || 0) + allocatedQuantity)
+          allocatedForItem += allocatedQuantity
+        }
+        if (allocatedForItem !== quantity) throw new Error(`As alocações FIFO do produto ${item.name || productId} não correspondem à quantidade vendida.`)
+      }
+      const batchEntries = [...batchQuantities.entries()].map(([id, quantity]) => ({
+        id, quantity, ref: db.doc(`stores/doce-cacau/stock_batches/${id}`)
+      }))
+      const batchSnaps = []
+      for (const entry of batchEntries) batchSnaps.push(await tx.get(entry.ref))
+      batchSnaps.forEach((snap, index) => {
+        const entry = batchEntries[index]
+        if (!snap.exists) throw new Error(`Lote FIFO ${entry.id} não encontrado. Nenhuma alteração foi aplicada.`)
+        const batch = snap.data()
+        if (String(batch.productId || '') !== batchProducts.get(entry.id)) throw new Error(`O lote FIFO ${entry.id} não pertence ao produto vendido. Estorno bloqueado.`)
+        const remaining = Number(batch.remainingQuantity)
+        const initial = Number(batch.initialQuantity)
+        const nextRemaining = remaining + entry.quantity
+        if (!Number.isFinite(remaining) || remaining < 0 || !Number.isFinite(initial) || initial < 0 || nextRemaining > initial) {
+          throw new Error(`A devolução ultrapassaria a quantidade original do lote FIFO ${entry.id}. Estorno bloqueado.`)
+        }
+      })
+
+      const legacyBatchEntries = legacyItems.map(item => {
+        const id = `return-${orderId}-${String(item.productId)}`
+        return { id, item, ref: db.doc(`stores/doce-cacau/stock_batches/${id}`) }
+      })
+      const legacyBatchSnaps = []
+      for (const entry of legacyBatchEntries) legacyBatchSnaps.push(await tx.get(entry.ref))
+      legacyBatchSnaps.forEach((snap, index) => {
+        if (snap.exists) throw new Error('Já existe um lote de devolução para um item sem rastreio FIFO. Confira o histórico antes de continuar.')
+      })
+
+      productEntries.forEach((entry, index) => {
+        const product = productSnaps[index].data()
+        const currentStock = Number(product.stock ?? 0)
+        const nextStock = currentStock + entry.quantity
+        if (!Number.isFinite(currentStock) || currentStock < 0 || !Number.isFinite(nextStock)) throw new Error(`O estoque atual do produto ${entry.id} está inválido. Estorno bloqueado.`)
+        const returnedLegacyBatchIds = legacyBatchEntries
+          .filter(batchEntry => String(batchEntry.item.productId) === entry.id)
+          .map(batchEntry => batchEntry.id)
+        tx.update(entry.ref, {
+          stock: nextStock,
+          stockBatchIds: [...new Set([...(Array.isArray(product.stockBatchIds) ? product.stockBatchIds : []), ...returnedLegacyBatchIds])],
+          outOfStockSince: null, archived: false,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        })
+        const movementId = `return-${orderId}-${entry.id}`
+        tx.create(db.doc(`stores/doce-cacau/stock_movements/${movementId}`), {
+          id: movementId, productId: entry.id, productName: String(product.name || entry.id),
+          type: 'Entrada', quantity: entry.quantity, date: now, user: operatorName,
+          userId: req.user.uid, detail: `Estorno da venda ${orderId.slice(0, 7)}: ${reason}`
+        })
+      })
+
+      batchEntries.forEach((entry, index) => {
+        const batch = batchSnaps[index].data()
+        tx.update(entry.ref, {
+          remainingQuantity: Math.max(0, Number(batch.remainingQuantity) || 0) + entry.quantity,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        })
+      })
+      legacyBatchEntries.forEach((entry, index) => {
+        const item = entry.item
+        tx.create(entry.ref, {
+          id: entry.id, productId: String(item.productId), productName: String(item.name || ''),
+          purchaseId: `return-${orderId}`, purchaseDate: now.slice(0, 10),
+          supplier: 'Devolução de venda antiga', initialQuantity: Number(item.quantity),
+          remainingQuantity: Number(item.quantity), unitCost: Math.max(0, Number(item.unitCost) || 0),
+          source: 'opening', createdAt: now
+        })
+      })
+
+      tx.update(orderRef, {
+        isCanceled: true, canceledAt: now, canceledBy: req.user.uid,
+        canceledByName: operatorName, cancelReason: reason,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedBy: req.user.uid, updatedByName: operatorName
+      })
+      tx.update(publicRef, {
+        status: 'cancelado', deliveryStatus: 'Pedido cancelado',
+        canceledAt: now, canceledBy: req.user.uid, canceledByName: operatorName,
+        cancellationReason: reason, updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      })
+    })
+
+    res.json({ ok: true, status: 'cancelado' })
+  } catch (error) {
+    console.error('Estorno pedido Loja Virtual:', error)
+    res.status(409).json({ error: error.message || 'Não foi possível estornar o pedido da loja virtual.' })
+  }
+})
+
 app.patch('/api/loja/admin/pedidos/:token', requireUser, async (req, res) => {
   try {
     const action = String(req.body.action || '')
@@ -707,13 +1048,39 @@ app.patch('/api/loja/admin/pedidos/:token', requireUser, async (req, res) => {
       const productRefs = items.map(item => db.doc(`stores/doce-cacau/products/${String(item.productId)}`))
       const productSnaps = []
       for (const ref of productRefs) productSnaps.push(await tx.get(ref))
-      productSnaps.forEach((snap, index) => {
-        const item = items[index]
+      const batchQueries = items.map(item => db.collection('stores/doce-cacau/stock_batches').where('productId', '==', String(item.productId)))
+      const batchSnaps = []
+      for (const batchQuery of batchQueries) batchSnaps.push(await tx.get(batchQuery))
+      const now = new Date().toISOString()
+      const fifoPlans = items.map((item, index) => {
+        const snap = productSnaps[index]
         if (!snap.exists) throw new Error(`Produto não encontrado: ${item.name || 'produto'}.`)
         const product = snap.data()
-        if (product.archived === true || product.isCanceled === true || Number(product.stock) < Number(item.quantity)) throw new Error(`Estoque insuficiente ou produto indisponível: ${item.name || product.name}.`)
+        const quantity = Number(item.quantity)
+        if (product.archived === true || product.isCanceled === true || Number(product.stock) < quantity) throw new Error(`Estoque insuficiente ou produto indisponível: ${item.name || product.name}.`)
+        const batches = batchSnaps[index].docs.map(docSnap => ({ id: docSnap.id, ref: docSnap.ref, data: docSnap.data(), remaining: Math.max(0, Number(docSnap.data().remainingQuantity) || 0) })).filter(batch => batch.remaining > 0)
+        const available = batches.reduce((sum, batch) => sum + batch.remaining, 0)
+        if (available < Number(product.stock)) {
+          const missing = Number(product.stock) - available
+          const id = `opening-fifo-${String(item.productId)}`
+          batches.push({ id, ref: db.doc(`stores/doce-cacau/stock_batches/${id}`), data: { id, productId: String(item.productId), productName: String(product.name || item.name), purchaseId: 'legacy-opening', purchaseDate: '0001-01-01', supplier: 'Saldo anterior à implantação do FIFO', initialQuantity: missing, remainingQuantity: missing, unitCost: Math.max(0, Number(product.cost) || 0), source: 'opening', createdAt: now }, remaining: missing, create: true })
+        }
+        batches.sort((a,b) => String(a.data.purchaseDate || '').localeCompare(String(b.data.purchaseDate || '')) || String(a.data.createdAt || '').localeCompare(String(b.data.createdAt || '')) || a.id.localeCompare(b.id))
+        let pending = quantity
+        const allocations = []
+        const updates = []
+        for (const batch of batches) {
+          if (pending <= 0) break
+          const take = Math.min(batch.remaining, pending)
+          if (take <= 0) continue
+          allocations.push({ batchId: batch.id, quantity: take, unitCost: Math.max(0, Number(batch.data.unitCost) || 0), purchaseId: String(batch.data.purchaseId || ''), purchaseDate: String(batch.data.purchaseDate || '') })
+          updates.push({ ref: batch.ref, remainingQuantity: batch.remaining - take, create: Boolean(batch.create), data: { ...batch.data, remainingQuantity: batch.remaining - take } })
+          pending -= take
+        }
+        if (pending > 0) throw new Error(`Os lotes de ${item.name || product.name} não cobrem o estoque disponível.`)
+        const costTotal = allocations.reduce((sum, lot) => sum + lot.quantity * lot.unitCost, 0)
+        return { allocations, updates, unitCost: quantity > 0 ? costTotal / quantity : 0 }
       })
-      const now = new Date().toISOString()
       const paidInAdvance = publicOrder.paymentMethod === 'pix_antecipado'
       const total = Number(publicOrder.total) || 0
       const orderId = `web-${String(req.params.token)}`
@@ -729,7 +1096,7 @@ app.patch('/api/loja/admin/pedidos/:token', requireUser, async (req, res) => {
       ].filter(Boolean).join(' | ')
       const order = {
         id: orderId, customer: String(publicOrder.customer?.name || 'Cliente da loja'), phone: String(publicOrder.customer?.phone || ''),
-        items: items.map(item => ({ productId: String(item.productId), name: String(item.name || ''), barcode: String(item.barcode || ''), quantity: Number(item.quantity), unitPrice: Number(item.unitPrice), unitCost: Math.max(0,Number(item.unitCost)||0) })),
+        items: items.map((item,index) => ({ productId: String(item.productId), name: String(item.name || ''), barcode: String(item.barcode || ''), quantity: Number(item.quantity), unitPrice: Number(item.unitPrice), unitCost: fifoPlans[index].unitCost, lotAllocations: fifoPlans[index].allocations })),
         total, subtotal: Number(publicOrder.subtotal) || total, deliveryFee: Number(publicOrder.deliveryFee) || 0,
         paymentStatus: paidInAdvance ? 'Pago' : 'A pagar', deliveryStatus: 'Reservado', paid: paidInAdvance ? total : 0,
         payments, seller: 'Loja Virtual', createdAt: now,
@@ -740,7 +1107,11 @@ app.patch('/api/loja/admin/pedidos/:token', requireUser, async (req, res) => {
         const item = items[index]
         const product = snap.data()
         const nextStock = Number(product.stock) - Number(item.quantity)
-        tx.update(productRefs[index], { stock: nextStock, outOfStockSince: nextStock > 0 ? null : product.outOfStockSince || now, updatedAt: admin.firestore.FieldValue.serverTimestamp() })
+        tx.update(productRefs[index], { stock: nextStock, stockBatchIds: [...new Set([...(Array.isArray(product.stockBatchIds) ? product.stockBatchIds : []), ...batchSnaps[index].docs.map(batchDoc => batchDoc.id), ...fifoPlans[index].updates.map(update => update.ref.id)])], outOfStockSince: nextStock > 0 ? null : product.outOfStockSince || now, updatedAt: admin.firestore.FieldValue.serverTimestamp() })
+        fifoPlans[index].updates.forEach(update => {
+          if (update.create) tx.set(update.ref, update.data)
+          else tx.update(update.ref, { remainingQuantity: update.remainingQuantity, updatedAt: admin.firestore.FieldValue.serverTimestamp() })
+        })
         const movementId = `web-${String(req.params.token).slice(0, 10)}-${index}`
         tx.set(db.doc(`stores/doce-cacau/stock_movements/${movementId}`), {
           id: movementId, productId: snap.id, productName: String(product.name || item.name), type: 'Reserva', quantity: Number(item.quantity),

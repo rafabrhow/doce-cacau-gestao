@@ -11,16 +11,46 @@ import { dateNow, loadStore, money, saveStore, uid } from './lib/store'
 import { auth, db, firebaseReady, teamAuth, enableAdminPush } from './lib/firebase'
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword, updateProfile } from 'firebase/auth'
 import {
-  collection, onSnapshot, setDoc, doc, getDoc, runTransaction, serverTimestamp
+  collection, onSnapshot, setDoc, doc, getDoc, getDocs, runTransaction, serverTimestamp, query, where
 } from 'firebase/firestore'
 import Modal from './components/Modal'
 import Scanner from './components/Scanner'
 import LojaVirtual from './loja-virtual/LojaVirtual'
 import PedidosLojaAdmin from './loja-virtual/PedidosLojaAdmin'
+import CacauShowImport from './components/CacauShowImport'
 import { defaultLojaVirtualSettings, type LojaVirtualSettings } from './loja-virtual/types'
 
 type Page = 'dashboard'|'products'|'catalogo'|'pos'|'orders'|'stock'|'finance'|'reports'|'users'|'loja'|'pedidos-loja'
 type TeamUser = { uid:string; name:string; email:string; role?:string; active?:boolean; lastLoginAt?:any; createdAt?:any }
+type StockPurchaseItem = { productId:string; productName:string; quantity:number; unitCost:number; totalCost:number; batchId:string; salePrice?:number }
+type StockPurchase = { id:string; date:string; supplier:string; invoice:string; notes:string; total:number; items:StockPurchaseItem[]; createdBy:string; createdByName:string }
+type StockBatch = { id:string; productId:string; productName:string; purchaseId:string; purchaseDate:string; supplier:string; initialQuantity:number; remainingQuantity:number; unitCost:number; source:'purchase'|'opening'; createdAt:string }
+type LotAllocation = { batchId:string; quantity:number; unitCost:number; purchaseId:string; purchaseDate:string }
+type FifoBatchDoc = { id:string; ref:any; data:any }
+
+function planFifoAllocation(productId:string,productName:string,stock:number,unitCost:number,quantity:number,batches:FifoBatchDoc[],fallbackId:string){
+  const normalized=batches.map(batch=>({...batch,remaining:Math.max(0,Number(batch.data.remainingQuantity)||0)})).filter(batch=>batch.remaining>0)
+  const available=normalized.reduce((sum,batch)=>sum+batch.remaining,0)
+  if(available<stock){
+    const missing=stock-available
+    normalized.push({id:fallbackId,ref:null,data:{id:fallbackId,productId,productName,purchaseId:'legacy-opening',purchaseDate:'0001-01-01',supplier:'Saldo anterior à implantação do FIFO',initialQuantity:missing,remainingQuantity:missing,unitCost:Math.max(0,unitCost),source:'opening',createdAt:new Date().toISOString()},remaining:missing})
+  }
+  normalized.sort((a,b)=>String(a.data.purchaseDate||'').localeCompare(String(b.data.purchaseDate||''))||String(a.data.createdAt||'').localeCompare(String(b.data.createdAt||''))||a.id.localeCompare(b.id))
+  let pending=quantity
+  const allocations:LotAllocation[]=[]
+  const updates:{batchId:string;ref:any;remainingQuantity:number;createData?:any}[]=[]
+  for(const batch of normalized){
+    if(pending<=0)break
+    const take=Math.min(batch.remaining,pending)
+    if(take<=0)continue
+    allocations.push({batchId:batch.id,quantity:take,unitCost:Math.max(0,Number(batch.data.unitCost)||0),purchaseId:String(batch.data.purchaseId||''),purchaseDate:String(batch.data.purchaseDate||'')})
+    updates.push({batchId:batch.id,ref:batch.ref,remainingQuantity:batch.remaining-take,...(!batch.ref?{createData:{...batch.data,remainingQuantity:batch.remaining-take}}:{})})
+    pending-=take
+  }
+  if(pending>0)throw new Error(`Os lotes de ${productName} não cobrem o estoque disponível. Confira o saldo antes de vender.`)
+  const totalCost=allocations.reduce((sum,lot)=>sum+lot.quantity*lot.unitCost,0)
+  return {allocations,updates,unitCost:quantity>0?totalCost/quantity:0}
+}
 
 function sumOrderPayments(order: Pick<Order,'payments'>): number {
   return (order.payments||[]).reduce((sum,payment)=> {
@@ -82,6 +112,11 @@ export default function App() {
   const [creatingTeamUser,setCreatingTeamUser] = useState(false)
   const [mobileOpen,setMobileOpen] = useState(false)
   const [modal,setModal] = useState<'product'|'scanner'|'stock'|'order'|null>(null)
+  const [purchaseModal,setPurchaseModal] = useState(false)
+  const [selectedPurchase,setSelectedPurchase] = useState<StockPurchase|null>(null)
+  const [purchases,setPurchases] = useState<StockPurchase[]>([])
+  const [reportView,setReportView] = useState<'general'|'purchases'>('general')
+  const [stockBatches,setStockBatches] = useState<StockBatch[]>([])
   const [scannerOpen,setScannerOpen] = useState(false)
   const [scannedBarcode,setScannedBarcode] = useState('')
   const [editing,setEditing] = useState<Product|null>(null)
@@ -158,8 +193,13 @@ export default function App() {
       }, e=>notify('Erro ao carregar pedidos: '+e.message)),
       onSnapshot(collection(db,'stores','doce-cacau','stock_movements'), snap=>{
         setData(old=>({...old,movements:snap.docs.map(d=>({...d.data(),id:d.id} as Movement)).sort((a,b)=>b.date.localeCompare(a.date))}))
-      }, e=>notify('Erro ao carregar estoque: '+e.message))
-      ,
+      }, e=>notify('Erro ao carregar estoque: '+e.message)),
+      onSnapshot(collection(db,'stores','doce-cacau','stock_purchases'), snap=>{
+        setPurchases(snap.docs.map(d=>({...d.data(),id:d.id} as StockPurchase)).sort((a,b)=>b.date.localeCompare(a.date)))
+      }, e=>notify('Erro ao carregar compras: '+e.message)),
+      onSnapshot(collection(db,'stores','doce-cacau','stock_batches'), snap=>{
+        setStockBatches(snap.docs.map(d=>({...d.data(),id:d.id} as StockBatch)))
+      }, e=>notify('Erro ao carregar lotes: '+e.message)),
       onSnapshot(collection(db,'stores','doce-cacau','users'), snap=>{
         setTeamUsers(snap.docs.map(d=>({...d.data(),uid:d.id} as TeamUser)).sort((a,b)=>(a.name||'').localeCompare(b.name||'')))
       }, e=>notify('Erro ao carregar equipe: '+e.message)),
@@ -298,14 +338,30 @@ export default function App() {
           if(snap.exists()){
             const current=snap.data() as Product
             const delta=p.stock-Number(current.stock||0)
-            tx.set(ref,{...p,stock:p.stock,outOfStockSince:p.stock>0?null:(Number(current.stock)>0?new Date().toISOString():(current as any).outOfStockSince||new Date().toISOString()),archived:false,updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
+            const batchIds=(Array.isArray((current as any).stockBatchIds)&&(current as any).stockBatchIds.length?(current as any).stockBatchIds:stockBatches.filter(batch=>batch.productId===p.id).map(batch=>batch.id)) as string[]
+            const batchRefs=[...new Set(batchIds)].map(id=>doc(db!,'stores','doce-cacau','stock_batches',id))
+            const batchSnaps=await Promise.all(batchRefs.map(batchRef=>tx.get(batchRef)))
+            const nextBatchIds=[...(Array.isArray((current as any).stockBatchIds)?(current as any).stockBatchIds:[]),...batchRefs.map(batchRef=>batchRef.id)]
+            if(delta<0){
+              const batches=batchSnaps.map(batch=>batch.exists()?({id:batch.id,ref:batch.ref,data:batch.data()}):null).filter(Boolean) as FifoBatchDoc[]
+              const plan=planFifoAllocation(p.id,p.name,Number(current.stock)||0,Number(current.cost)||0,Math.abs(delta),batches,`opening-fifo-${p.id}`)
+              plan.updates.forEach(update=>{const batchRef=update.ref||doc(db!,'stores','doce-cacau','stock_batches',update.batchId);if(update.createData)tx.set(batchRef,update.createData);else tx.update(batchRef,{remainingQuantity:update.remainingQuantity,updatedAt:serverTimestamp()})})
+              nextBatchIds.push(...plan.updates.map(update=>update.batchId))
+            }else if(delta>0){
+              const batchId=`adjustment-${uid()}`
+              tx.set(doc(db!,'stores','doce-cacau','stock_batches',batchId),{id:batchId,productId:p.id,productName:p.name,purchaseId:`adjustment-${batchId}`,purchaseDate:dateNow(),supplier:'Ajuste pelo cadastro do produto',initialQuantity:delta,remainingQuantity:delta,unitCost:Math.max(0,Number(p.cost)||0),source:'opening',createdAt:dateNow(),note:'Ajuste de estoque pelo cadastro do produto'})
+              nextBatchIds.push(batchId)
+            }
+            tx.set(ref,{...p,stockBatchIds:[...new Set(nextBatchIds)],outOfStockSince:p.stock>0?null:(Number(current.stock)>0?new Date().toISOString():(current as any).outOfStockSince||new Date().toISOString()),archived:false,updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
             if(delta!==0){
               const movement=addMovement({...p,stock:Number(current.stock||0)},delta>0?'Entrada':'Ajuste',Math.abs(delta),'Ajuste de estoque pelo cadastro do produto')
               tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
             }
           } else {
-            tx.set(ref,{...p,outOfStockSince:p.stock>0?null:new Date().toISOString(),archived:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),createdBy:auth!.currentUser!.uid,createdByName:user.name})
+            const initialBatchId=`opening-${p.id}`
+            tx.set(ref,{...p,stockBatchIds:p.stock>0?[initialBatchId]:[],outOfStockSince:p.stock>0?null:new Date().toISOString(),archived:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),createdBy:auth!.currentUser!.uid,createdByName:user.name})
             if(p.stock>0){
+              tx.set(doc(db!,'stores','doce-cacau','stock_batches',initialBatchId),{id:initialBatchId,productId:p.id,productName:p.name,purchaseId:'opening-stock',purchaseDate:dateNow(),supplier:'Estoque inicial',initialQuantity:p.stock,remainingQuantity:p.stock,unitCost:Math.max(0,Number(p.cost)||0),source:'opening',createdAt:dateNow()})
               const movement=addMovement(p,'Entrada',p.stock,'Estoque inicial')
               tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
             }
@@ -319,6 +375,190 @@ export default function App() {
       setModal(null);notify('Produto salvo no banco de dados.')
     } catch(e) { notify('Não foi possível salvar o produto: '+(e as Error).message) }
   }
+  async function deleteProduct(product:Product){
+    if(!auth?.currentUser){notify('Entre no sistema para excluir um produto.');return}
+    try{
+      const token=await auth.currentUser.getIdToken()
+      const response=await fetch(`/api/admin/products/${encodeURIComponent(product.id)}`,{method:'DELETE',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({confirm:true})})
+      const result=await response.json().catch(()=>null)
+      if(!response.ok)throw new Error(result?.error||'Não foi possível excluir o produto.')
+      setModal(null);setEditing(null)
+      notify('Produto excluído com sucesso.')
+    }catch(error){notify((error as Error).message)}
+  }
+
+  async function createProductForPurchase(input:{name:string;category:string;brand:string;barcode:string;price:number;unitCost:number;cacauShowCode?:string}):Promise<Product>{
+    const product:Product={id:uid(),name:input.name.trim(),category:input.category.trim()||'Bombons',brand:input.brand.trim()||'Sem marca',barcode:input.barcode.trim(),cacauShowCode:input.cacauShowCode?.trim()||undefined,cost:input.unitCost,price:input.price,stock:0,minStock:2,expiry:'',image:''}
+    if(!product.name)throw new Error('Informe o nome do produto.')
+    if(!Number.isFinite(product.price)||product.price<0)throw new Error('Informe um preço de venda válido.')
+    if(db&&auth?.currentUser){
+      await setDoc(doc(db,'stores','doce-cacau','products',product.id),{...product,outOfStockSince:new Date().toISOString(),archived:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp(),createdBy:auth.currentUser.uid,createdByName:user.name})
+    }else{
+      await persist({...data,products:[product,...data.products]})
+    }
+    setData(old=>({...old,products:[product,...old.products.filter(p=>p.id!==product.id)]}))
+    return product
+  }
+
+  async function saveStockPurchase(payload:{date:string;supplier:string;invoice:string;notes:string;items:{productId:string;quantity:number;unitCost:number;salePrice:number}[]}){
+    if(!payload.items.length){notify('Adicione pelo menos um produto à compra.');return}
+    const grouped=new Map<string,{quantity:number;unitCost:number;salePrice:number}>()
+    for(const item of payload.items){
+      if(!item.productId||!Number.isInteger(item.quantity)||item.quantity<=0||!Number.isFinite(item.unitCost)||item.unitCost<0||!Number.isFinite(item.salePrice)||item.salePrice<0){notify('Confira os produtos, as quantidades e os custos informados.');return}
+      if(grouped.has(item.productId)){
+        const duplicate=data.products.find(product=>product.id===item.productId)?.name||'Este produto'
+        notify(`${duplicate} já foi adicionado a esta compra. Edite o item existente em vez de adicioná-lo novamente.`)
+        return
+      }
+      grouped.set(item.productId,{quantity:item.quantity,unitCost:item.unitCost,salePrice:item.salePrice})
+    }
+    const purchaseId=uid(), createdAt=dateNow(), purchaseItems:StockPurchaseItem[]=[]
+    const total=[...grouped.values()].reduce((sum,item)=>sum+item.quantity*item.unitCost,0)
+    try{
+      if(db&&auth?.currentUser){
+        await runTransaction(db,async tx=>{
+          purchaseItems.length=0
+          const entries=[...grouped.entries()]
+          const productRefs=entries.map(([productId])=>doc(db!,'stores','doce-cacau','products',productId))
+          const productSnaps=await Promise.all(productRefs.map(ref=>tx.get(ref)))
+          // O lote inicial usa um ID determinístico por produto. Assim, a leitura
+          // transacional evita criar o estoque inicial duas vezes em compras concorrentes.
+          const openingRefs=entries.map(([productId])=>doc(db!,'stores','doce-cacau','stock_batches',`opening-${productId}`))
+          const openingSnaps=await Promise.all(openingRefs.map(ref=>tx.get(ref)))
+          entries.forEach(([productId,item],index)=>{
+            const snap=productSnaps[index]
+            if(!snap.exists())throw new Error('Um dos produtos selecionados não existe mais.')
+            const product=snap.data() as Product
+            if((product as any).archived)throw new Error(`Reative o produto ${product.name} antes de registrar uma compra.`)
+            const currentStock=Math.max(0,Number(product.stock)||0)
+            if(currentStock>0&&!openingSnaps[index].exists()){
+              const openingId=`opening-${productId}`
+              tx.set(openingRefs[index],{
+                id:openingId,productId,productName:product.name,purchaseId:'opening-stock',purchaseDate:String((product as any).createdAt?.toDate?.()?.toISOString?.()||product.expiry||createdAt),supplier:'Estoque anterior',initialQuantity:currentStock,remainingQuantity:currentStock,unitCost:Math.max(0,Number(product.cost)||0),source:'opening',createdAt
+              })
+            }
+            const batchId=`${purchaseId}-${productId}`
+            const nextStock=currentStock+item.quantity
+            tx.update(productRefs[index],{stock:nextStock,cost:item.unitCost,price:item.salePrice,stockBatchIds:[...new Set([...(Array.isArray((product as any).stockBatchIds)?(product as any).stockBatchIds:[]),...(currentStock>0?[`opening-${productId}`]:[]),batchId])],outOfStockSince:null,archived:false,updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name,lastPurchaseAt:payload.date,lastPurchaseCost:item.unitCost})
+            tx.set(doc(db!,'stores','doce-cacau','stock_batches',batchId),{
+              id:batchId,productId,productName:product.name,purchaseId,purchaseDate:payload.date,supplier:payload.supplier.trim(),initialQuantity:item.quantity,remainingQuantity:item.quantity,unitCost:item.unitCost,source:'purchase',createdAt
+            })
+            const movement=addMovement({...product,id:productId},'Entrada',item.quantity,`Compra ${purchaseId.slice(0,7)}${payload.supplier.trim()?` · ${payload.supplier.trim()}`:''}`)
+            tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
+            purchaseItems.push({productId,productName:product.name,quantity:item.quantity,unitCost:item.unitCost,totalCost:item.quantity*item.unitCost,batchId,salePrice:item.salePrice})
+          })
+          tx.set(doc(db!,'stores','doce-cacau','stock_purchases',purchaseId),{
+            id:purchaseId,date:payload.date,supplier:payload.supplier.trim(),invoice:payload.invoice.trim(),notes:payload.notes.trim(),total,items:purchaseItems,
+            createdBy:auth!.currentUser!.uid,createdByName:user.name,createdAt:serverTimestamp()
+          })
+        })
+      }else{
+        for(const [productId,item] of grouped){
+          const product=data.products.find(p=>p.id===productId)
+          if(!product)throw new Error('Produto não encontrado.')
+          const batchId=`${purchaseId}-${productId}`
+          if(product.stock>0)notify(`Atenção: estoque anterior de ${product.name} ainda será tratado como lote inicial na migração para o Firebase.`)
+          purchaseItems.push({productId,productName:product.name,quantity:item.quantity,unitCost:item.unitCost,totalCost:item.quantity*item.unitCost,batchId,salePrice:item.salePrice})
+        }
+        const nextProducts=data.products.map(p=>{const item=grouped.get(p.id);return item?{...p,stock:p.stock+item.quantity,cost:item.unitCost,price:item.salePrice}:p})
+        await persist({...data,products:nextProducts,movements:[...purchaseItems.map(i=>addMovement(data.products.find(p=>p.id===i.productId)!,'Entrada',i.quantity,`Compra ${purchaseId.slice(0,7)}`)),...data.movements]})
+        const localPurchase={id:purchaseId,date:payload.date,supplier:payload.supplier,invoice:payload.invoice,notes:payload.notes,total,items:purchaseItems,createdBy:'local',createdByName:user.name}
+        setPurchases(old=>[localPurchase,...old])
+      }
+      setPurchaseModal(false)
+      notify('Compra registrada e estoque atualizado com sucesso.')
+    }catch(error){notify('Não foi possível registrar a compra: '+(error as Error).message)}
+  }
+
+  async function deleteTestPurchase(purchase:StockPurchase){
+    if(!/^teste\b/i.test(String(purchase.supplier||'').trim())){
+      notify('Por segurança, somente compras identificadas como teste podem ser removidas por esta opção.')
+      return
+    }
+    if(!db||!auth?.currentUser){notify('Esta operação exige conexão com o Firebase e uma sessão autenticada.');return}
+    const accepted=window.confirm(`Excluir a compra de teste “${purchase.supplier}” de ${new Date(`${purchase.date}T12:00:00`).toLocaleDateString('pt-BR')} no valor de ${money(purchase.total)}? O estoque será revertido e os lotes/movimentos exclusivos dessa compra serão removidos. Esta ação não pode ser desfeita.`)
+    if(!accepted)return
+    try{
+      // O SDK do Firestore não permite tx.get() em CollectionReference.
+      // Consultamos as coleções antes da transação e, dentro dela, validamos
+      // novamente os documentos individuais que serão alterados.
+      const root=['stores','doce-cacau'] as const
+      const [allBatchesSnap,allPurchasesSnap,ordersSnap,movementsSnap]=await Promise.all([
+        getDocs(collection(db,...root,'stock_batches')),
+        getDocs(collection(db,...root,'stock_purchases')),
+        getDocs(collection(db,...root,'orders')),
+        getDocs(collection(db,...root,'stock_movements'))
+      ])
+      await runTransaction(db,async tx=>{
+        const purchaseRef=doc(db!,...root,'stock_purchases',purchase.id)
+        const purchaseSnap=await tx.get(purchaseRef)
+        if(!purchaseSnap.exists())throw new Error('Esta compra já foi removida ou não existe mais.')
+        const current=purchaseSnap.data() as StockPurchase
+        if(!/^teste\b/i.test(String(current.supplier||'').trim()))throw new Error('A compra não está identificada como teste. Operação bloqueada.')
+        const items=Array.isArray(current.items)?current.items:[]
+        if(!items.length)throw new Error('A compra não possui itens para reverter.')
+        const grouped=new Map<string,{quantity:number;batchIds:string[]}>()
+        items.forEach(item=>{
+          const entry=grouped.get(item.productId)||{quantity:0,batchIds:[]}
+          entry.quantity+=Number(item.quantity)||0
+          if(item.batchId)entry.batchIds.push(item.batchId)
+          grouped.set(item.productId,entry)
+        })
+        const batchRefs=[...new Set(items.map(item=>item.batchId).filter(Boolean))].map(id=>doc(db!,...root,'stock_batches',id))
+        const productRefs=[...grouped.keys()].map(id=>doc(db!,...root,'products',id))
+        const [batchSnaps,productSnaps]=await Promise.all([
+          Promise.all(batchRefs.map(ref=>tx.get(ref))),
+          Promise.all(productRefs.map(ref=>tx.get(ref)))
+        ])
+        const batchIds=new Set(batchRefs.map(ref=>ref.id))
+        batchSnaps.forEach((snap,index)=>{
+          if(!snap.exists())throw new Error(`O lote ${batchRefs[index].id} não foi localizado. Para proteger o FIFO, a exclusão foi cancelada.`)
+          const batch=snap.data() as StockBatch
+          if(batch.purchaseId!==current.id)throw new Error(`O lote ${batch.id} não pertence exclusivamente a esta compra.`)
+          if(Number(batch.remainingQuantity)!==Number(batch.initialQuantity))throw new Error(`O lote de ${batch.productName} já foi utilizado ou movimentado. Não é seguro excluir esta compra.`)
+        })
+        for(const orderDoc of ordersSnap.docs){
+          const order=orderDoc.data() as Order
+          for(const item of order.items||[]){
+            const allocations=(item as any).lotAllocations||[]
+            if(allocations.some((allocation:any)=>batchIds.has(String(allocation.batchId))))throw new Error(`O lote desta compra já está vinculado à venda ${orderDoc.id.slice(0,7)}. A exclusão foi bloqueada para preservar o histórico FIFO.`)
+          }
+        }
+        const matchingMovements=movementsSnap.docs.filter(movementDoc=>{
+          const movement=movementDoc.data() as any
+          if(movement.purchaseId===current.id)return true
+          const detail=String(movement.detail||'')
+          return movement.type==='Entrada'&&detail.startsWith(`Compra ${current.id.slice(0,7)}`)&&grouped.has(String(movement.productId))
+        })
+        if(matchingMovements.length!==grouped.size)throw new Error('Não foi possível identificar com segurança todos os movimentos de entrada desta compra. Nenhum dado foi alterado.')
+        const allRemainingBatches=allBatchesSnap.docs.map(snap=>({id:snap.id,data:snap.data() as StockBatch})).filter(entry=>!batchIds.has(entry.id))
+        const otherPurchases=allPurchasesSnap.docs.filter(snap=>snap.id!==current.id).map(snap=>({id:snap.id,data:snap.data() as StockPurchase}))
+        productSnaps.forEach((snap,index)=>{
+          const productId=productRefs[index].id
+          const groupedItem=grouped.get(productId)!
+          if(!snap.exists())throw new Error('Um produto desta compra não existe mais no cadastro.')
+          const product=snap.data() as Product
+          if(Number(product.stock)<groupedItem.quantity)throw new Error(`O estoque atual de ${product.name} é menor que a quantidade desta compra. A exclusão foi bloqueada.`)
+          const nextStock=Number(product.stock)-groupedItem.quantity
+          const remainingProductBatches=allRemainingBatches.filter(entry=>entry.data.productId===productId)
+          const latestBatch=remainingProductBatches.sort((a,b)=>String(b.data.purchaseDate||'').localeCompare(String(a.data.purchaseDate||''))||String(b.data.createdAt||'').localeCompare(String(a.data.createdAt||'')))[0]
+          const latestPurchase=otherPurchases.filter(entry=>entry.data.items?.some(item=>item.productId===productId)).sort((a,b)=>String(b.data.date||'').localeCompare(String(a.data.date||'')))[0]
+          const latestPurchaseItem=latestPurchase?.data.items.find(item=>item.productId===productId)
+          const patch:any={stock:nextStock,stockBatchIds:(Array.isArray((product as any).stockBatchIds)?(product as any).stockBatchIds:[]).filter((id: string)=>!batchIds.has(String(id))),outOfStockSince:nextStock>0?null:(product as any).outOfStockSince||new Date().toISOString(),updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name}
+          if(latestBatch)patch.cost=Number(latestBatch.data.unitCost)||0
+          else if(remainingProductBatches.length===0)patch.cost=0
+          if(latestPurchaseItem?.salePrice!==undefined)patch.price=Number(latestPurchaseItem.salePrice)||0
+          tx.update(productRefs[index],patch)
+        })
+        batchRefs.forEach(ref=>tx.delete(ref))
+        matchingMovements.forEach(snap=>tx.delete(snap.ref))
+        tx.delete(purchaseRef)
+      })
+      setSelectedPurchase(null)
+      notify('Compra de teste removida. Estoque, lotes FIFO e movimentos correspondentes foram revertidos.')
+    }catch(error){notify('Não foi possível excluir a compra de teste: '+(error as Error).message)}
+  }
+
   function normalizeBarcode(value:unknown){
     let code=String(value??'').trim().replace(/^\](?:C1|E0|d2)/i,'')
     // ZXing pode devolver espaços ou separadores; para GTIN/EAN comparamos apenas os dígitos.
@@ -369,23 +609,32 @@ export default function App() {
         await runTransaction(db,async tx=>{
           const refs=cart.map(i=>({item:i,ref:doc(db,'stores','doce-cacau','products',i.productId)}))
           const snaps=await Promise.all(refs.map(x=>tx.get(x.ref)))
-          snaps.forEach((snap,index)=>{
-            const item=refs[index].item
+          const batchRefs=refs.map((entry,index)=>{const product=snaps[index].data() as Product;const ids=(product as any).stockBatchIds as string[]|undefined;const knownIds=ids?.length?ids:stockBatches.filter(batch=>batch.productId===entry.item.productId).map(batch=>batch.id);return [...new Set(knownIds)].map(id=>doc(db!,'stores','doce-cacau','stock_batches',id))})
+          const batchSnaps=await Promise.all(batchRefs.map(list=>Promise.all(list.map(ref=>tx.get(ref)))))
+          const fifoPlans=refs.map((entry,index)=>{
+            const item=entry.item, snap=snaps[index]
             if(!snap.exists()) throw new Error(`Produto não encontrado: ${item.name}`)
             const product=snap.data() as Product
             if((product as any).archived) throw new Error(`Produto arquivado e indisponível para venda: ${item.name}`)
             if(Number(product.stock)<item.quantity) throw new Error(`Estoque insuficiente: ${item.name}`)
+            const batches=batchSnaps[index].map(batch=>batch.exists()?({id:batch.id,ref:batch.ref,data:batch.data()}):null).filter(Boolean) as FifoBatchDoc[]
+            return planFifoAllocation(item.productId,item.name,Number(product.stock),Number(product.cost)||0,item.quantity,batches,`opening-fifo-${item.productId}`)
           })
           const itemsWithCost=cart.map((item,index)=>({
             ...item,
-            unitCost:Math.max(0,Number((snaps[index].data() as Product).cost)||0)
+            unitCost:fifoPlans[index].unitCost,
+            lotAllocations:fifoPlans[index].allocations
           }))
-          snaps.forEach((snap,index)=>{
-            const item=refs[index].item
-            const product=snap.data() as Product
+          refs.forEach((entry,index)=>{
+            const snap=snaps[index], item=entry.item, product=snap.data() as Product, plan=fifoPlans[index]
             const nextStock=Number(product.stock)-item.quantity
-            tx.update(refs[index].ref,{stock:nextStock,outOfStockSince:nextStock>0?null:(product as any).outOfStockSince||new Date().toISOString(),updatedAt:serverTimestamp()})
-            const movement=addMovement({...product,id:snap.id},status==='Reservado'?'Reserva':'Saída',item.quantity,status==='Reservado'?'Reserva de pedido':'Venda no PDV')
+            tx.update(entry.ref,{stock:nextStock,stockBatchIds:[...new Set([...((product as any).stockBatchIds||[]),...batchRefs[index].map(batchRef=>batchRef.id),...plan.updates.map(update=>update.batchId)])],outOfStockSince:nextStock>0?null:(product as any).outOfStockSince||new Date().toISOString(),updatedAt:serverTimestamp()})
+            plan.updates.forEach(update=>{
+              const batchRef=update.ref||doc(db!,'stores','doce-cacau','stock_batches',update.batchId)
+              if(update.createData)tx.set(batchRef,update.createData)
+              else tx.update(batchRef,{remainingQuantity:update.remainingQuantity,updatedAt:serverTimestamp()})
+            })
+            const movement=addMovement({...product,id:snap.id},status==='Reservado'?'Reserva':'Saída',item.quantity,status==='Reservado'?'Reserva de pedido (FIFO)':'Venda no PDV (FIFO)')
             tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
           })
           tx.set(doc(db!,'stores','doce-cacau','orders',order.id),{...order,items:itemsWithCost,createdBy:auth!.currentUser!.uid,createdByName:user.name,createdAt:order.createdAt,serverCreatedAt:serverTimestamp()})
@@ -435,6 +684,12 @@ export default function App() {
   }
   async function saveOrderEdit(original:Order, patch:Pick<Order,'customer'|'phone'|'items'|'discount'|'notes'|'pickupDate'>){
     if(original.isCanceled){notify('Uma venda estornada não pode ser editada.');return}
+    const hasFifoLots=original.items.some(item=>(item as any).lotAllocations?.length)
+    const originalQuantities=new Map<string,number>(), editedQuantities=new Map<string,number>()
+    original.items.forEach(item=>originalQuantities.set(item.productId,(originalQuantities.get(item.productId)||0)+item.quantity))
+    patch.items.forEach(item=>editedQuantities.set(item.productId,(editedQuantities.get(item.productId)||0)+item.quantity))
+    const quantityChanged=[...new Set([...originalQuantities.keys(),...editedQuantities.keys()])].some(id=>(originalQuantities.get(id)||0)!==(editedQuantities.get(id)||0))
+    if(quantityChanged){notify(hasFifoLots?'Esta venda já possui lotes FIFO vinculados. Para alterar quantidades sem perder a rastreabilidade, estorne a venda e registre uma nova.':'Para manter o saldo dos lotes FIFO correto, alterações de quantidade em vendas antigas devem ser feitas por estorno e novo registro. Os demais dados podem ser editados normalmente.');return}
     const subtotal=patch.items.reduce((sum,item)=>sum+item.quantity*item.unitPrice,0)
     const discount=Math.min(subtotal,Math.max(0,Number(patch.discount)||0))
     const total=Math.max(0,subtotal-discount)
@@ -479,7 +734,7 @@ export default function App() {
             const unitCost=oldItem&&oldQuantity===newQuantity&&oldItem.unitCost!==undefined
               ?Number(oldItem.unitCost)
               :Math.max(0,Number(product.cost)||0)
-            return {...item,unitCost}
+            return {...item,unitCost,lotAllocations:oldItem?.lotAllocations}
           })
           tx.update(orderRef,{...patch,items:itemsWithCost,subtotal,discount,total,paid:sumOrderPayments(current),paymentStatus:sumOrderPayments(current)>=total-0.001?'Pago':sumOrderPayments(current)>0?'Parcial':'A pagar',updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
         })
@@ -492,7 +747,7 @@ export default function App() {
           const unitCost=oldItem&&oldQuantity===newQuantity&&oldItem.unitCost!==undefined
             ?Number(oldItem.unitCost)
             :Math.max(0,Number(product.cost)||0)
-          return {...item,unitCost}
+          return {...item,unitCost,lotAllocations:oldItem?.lotAllocations}
         })
         const updatedWithCost={...updated,items:itemsWithCost}
         const products=data.products.map(p=>{const delta=(oldQty.get(p.id)||0)-(newQty.get(p.id)||0);return delta?{...p,stock:p.stock+delta}:p})
@@ -507,6 +762,17 @@ export default function App() {
     if(!reason.trim()){notify('Informe o motivo do estorno.');return}
     try{
       if(db&&auth?.currentUser){
+        if((order as any).source==='loja_virtual'&&order.id.startsWith('web-')){
+          const token=order.id.slice(4)
+          const idToken=await getAdminToken()
+          const response=await fetch(`/api/loja/admin/pedidos/${encodeURIComponent(token)}/estornar`,{
+            method:'POST',
+            headers:{Authorization:`Bearer ${idToken}`,'Content-Type':'application/json'},
+            body:JSON.stringify({reason:reason.trim()})
+          })
+          const result=await response.json().catch(()=>({}))
+          if(!response.ok)throw new Error(result.error||'Não foi possível estornar o pedido da loja virtual.')
+        }else{
         await runTransaction(db,async tx=>{
           const orderRef=doc(db!,'stores','doce-cacau','orders',order.id), orderSnap=await tx.get(orderRef)
           if(!orderSnap.exists())throw new Error('Venda não encontrada.')
@@ -515,14 +781,28 @@ export default function App() {
           const refs=current.items.map(item=>({item,ref:doc(db!,'stores','doce-cacau','products',item.productId)}))
           const snaps=await Promise.all(refs.map(x=>tx.get(x.ref)))
           snaps.forEach((snap,index)=>{if(!snap.exists())throw new Error(`Produto não encontrado: ${refs[index].item.name}`)})
-          snaps.forEach((snap,index)=>{
-            const item=refs[index].item, product=snap.data() as Product, next=Number(product.stock)+item.quantity
-            tx.update(refs[index].ref,{stock:next,outOfStockSince:null,updatedAt:serverTimestamp()})
+          const allocationRefs=current.items.flatMap(item=>(item as any).lotAllocations||[]).map((allocation:any)=>({allocation,ref:doc(db!,'stores','doce-cacau','stock_batches',String(allocation.batchId))}))
+          const allocationSnaps=await Promise.all(allocationRefs.map(entry=>tx.get(entry.ref)))
+          refs.forEach((entry,index)=>{
+            const snap=snaps[index], item=entry.item, product=snap.data() as Product, next=Number(product.stock)+item.quantity
+            tx.update(entry.ref,{stock:next,outOfStockSince:null,updatedAt:serverTimestamp()})
             const movement=addMovement({...product,id:snap.id},'Entrada',item.quantity,`Estorno da venda ${order.id.slice(0,7)}: ${reason.trim()}`)
             tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
           })
+          allocationRefs.forEach((entry,index)=>{
+            const snap=allocationSnaps[index], allocation=entry.allocation
+            if(!snap.exists())throw new Error(`Lote ${allocation.batchId} não encontrado para devolver o estoque.`)
+            tx.update(entry.ref,{remainingQuantity:Math.max(0,Number(snap.data().remainingQuantity)||0)+Number(allocation.quantity||0),updatedAt:serverTimestamp()})
+          })
+          // Pedidos antigos sem rastreio de lote são devolvidos a um lote de ajuste,
+          // sem atribuir origem fictícia às vendas históricas.
+          current.items.filter(item=>!(item as any).lotAllocations?.length).forEach(item=>{
+            const batchId=`return-${order.id}-${item.productId}`
+            tx.set(doc(db!,'stores','doce-cacau','stock_batches',batchId),{id:batchId,productId:item.productId,productName:item.name,purchaseId:`return-${order.id}`,purchaseDate:dateNow(),supplier:'Devolução de venda antiga',initialQuantity:item.quantity,remainingQuantity:item.quantity,unitCost:Math.max(0,Number(item.unitCost)||0),source:'opening',createdAt:dateNow()})
+          })
           tx.update(orderRef,{isCanceled:true,canceledAt:dateNow(),canceledBy:auth!.currentUser!.uid,canceledByName:user.name,cancelReason:reason.trim(),updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
         })
+        }
       }else{
         const products=data.products.map(p=>{const qty=order.items.filter(i=>i.productId===p.id).reduce((a,i)=>a+i.quantity,0);return qty?{...p,stock:p.stock+qty,outOfStockSince:null}:p})
         const movements=order.items.map(i=>{const p=data.products.find(x=>x.id===i.productId)!;return addMovement(p,'Entrada',i.quantity,`Estorno da venda ${order.id.slice(0,7)}: ${reason.trim()}`)})
@@ -573,9 +853,27 @@ export default function App() {
           const current=snap.data() as Product
           const nextStock=Number(current.stock)+qty
           if(nextStock<0) throw new Error('A quantidade de saída é maior que o estoque disponível.')
-          tx.update(ref,{stock:nextStock,outOfStockSince:nextStock>0?null:(current as any).outOfStockSince||new Date().toISOString(),updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
+          const batchIds=(Array.isArray((current as any).stockBatchIds)&&(current as any).stockBatchIds.length?(current as any).stockBatchIds:stockBatches.filter(batch=>batch.productId===p.id).map(batch=>batch.id)) as string[]
+          const batchRefs=[...new Set(batchIds)].map(id=>doc(db!,'stores','doce-cacau','stock_batches',id))
+          const batchSnaps=await Promise.all(batchRefs.map(batchRef=>tx.get(batchRef)))
           const movement=addMovement({...current,id:p.id},qty>=0?'Entrada':'Ajuste',Math.abs(qty),detail)
-          tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
+          let touchedBatchIds:string[]=[]
+          if(qty<0){
+            const batches=batchSnaps.map(batch=>batch.exists()?({id:batch.id,ref:batch.ref,data:batch.data()}):null).filter(Boolean) as FifoBatchDoc[]
+            const plan=planFifoAllocation(p.id,current.name,Number(current.stock),Number(current.cost)||0,Math.abs(qty),batches,`opening-fifo-${p.id}`)
+            touchedBatchIds=plan.updates.map(update=>update.batchId)
+            plan.updates.forEach(update=>{
+              const batchRef=update.ref||doc(db!,'stores','doce-cacau','stock_batches',update.batchId)
+              if(update.createData)tx.set(batchRef,update.createData)
+              else tx.update(batchRef,{remainingQuantity:update.remainingQuantity,updatedAt:serverTimestamp()})
+            })
+            tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),{...movement,lotAllocations:plan.allocations})
+          }else{
+            const batchId=`adjustment-${movement.id}`
+            tx.set(doc(db!,'stores','doce-cacau','stock_batches',batchId),{id:batchId,productId:p.id,productName:current.name,purchaseId:`adjustment-${movement.id}`,purchaseDate:dateNow(),supplier:'Ajuste manual',initialQuantity:qty,remainingQuantity:qty,unitCost:Math.max(0,Number(current.cost)||0),source:'opening',createdAt:dateNow(),note:detail})
+            tx.set(doc(db!,'stores','doce-cacau','stock_movements',movement.id),movement)
+          }
+          tx.update(ref,{stock:nextStock,stockBatchIds:[...new Set([...((current as any).stockBatchIds||[]),...(qty<0?[...batchRefs.map(batchRef=>batchRef.id),...touchedBatchIds]:[`adjustment-${movement.id}`])])],outOfStockSince:nextStock>0?null:(current as any).outOfStockSince||new Date().toISOString(),updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
         })
       } else {
         const nextStock=Math.max(0,p.stock+qty);const nextP={...p,stock:nextStock,outOfStockSince:nextStock>0?undefined:(p as any).outOfStockSince||new Date().toISOString()}
@@ -970,7 +1268,7 @@ export default function App() {
     <main className="main"><header className="topbar"><button className="icon-btn menu-toggle" onClick={()=>setMobileOpen(true)}><Menu/></button><div><span className="eyebrow">DOCE CACAU /</span><b>{nav.find(n=>n.id===page)?.label}</b></div><div className="top-actions">{logged&&<button className={`push-toggle ${pushEnabled?'enabled':''}`} onClick={()=>void activatePushNotifications()} disabled={pushBusy||pushEnabled} title={pushEnabled?'Notificações ativadas neste dispositivo':'Ativar notificações de novos pedidos'}><Bell size={17}/>{pushBusy?'Ativando...':pushEnabled?'Notificações ativadas':'Ativar notificações'}</button>}<div className="avatar" title={user.name}>{user.name.slice(0,1).toUpperCase()}</div></div></header>
     <section className="content">
       {page==='dashboard'&&<><div className="welcome"><div><span className="eyebrow">{new Date().toLocaleDateString('pt-BR',{weekday:'long'}).toLocaleUpperCase('pt-BR')} • DOCE CACAU</span><h1>Olá, {user.name.split(' ')[0]}! <span>☕</span></h1><p>Veja como está a sua chocolateria hoje.</p></div><button className="primary" onClick={()=>setPage('pos')}><Plus size={18}/> Nova venda</button></div><div className="stats-grid"><Stat icon={<Wallet/>} label="Vendas do mês" value={money(monthTotal)} hint={`${monthOrders.length} pedidos registrados`}/><Stat icon={<ClipboardList/>} label="Reservas pendentes" value={String(data.orders.filter(o=>o.deliveryStatus==='Reservado'&&!o.isCanceled).length)} hint="Aguardando retirada"/><Stat icon={<TrendingUp/>} label="A receber" value={money(unpaid)} hint="Saldo de pedidos em aberto"/><Stat icon={<Package/>} label="Produtos cadastrados" value={String(activeProducts.length)} hint={`${low.length} com estoque baixo`}/></div><div className="dashboard-grid"><div className="panel"><div className="panel-title"><div><h2>Movimentações recentes</h2><p>Últimas atividades registradas</p></div><button className="text-btn" onClick={()=>setPage('stock')}>Ver estoque</button></div>{data.movements.slice(0,6).length?data.movements.slice(0,6).map(m=><div className="activity" key={m.id}><span className="activity-icon"><Package size={17}/></span><div><b>{m.productName}</b><small>{m.detail} · {m.user}</small></div><strong className={m.type==='Entrada'?'positive':''}>{m.type==='Entrada'?'+':'−'}{m.quantity}</strong></div>):<Empty text="As movimentações aparecerão aqui quando você cadastrar produtos e registrar vendas."/>}</div><div className="panel"><div className="panel-title"><div><h2>Atenção ao estoque</h2><p>Produtos no limite mínimo</p></div><AlertTriangle size={19} className="warning-text"/></div>{low.length?low.slice(0,6).map(p=><div className="stock-alert" key={p.id}><div><b>{p.name}</b><small>Mínimo: {p.minStock} unidades</small></div><span className="badge danger">{p.stock} un.</span></div>):<Empty text="Nenhum produto com estoque baixo."/>}</div></div><div className="panel"><div className="panel-title"><div><h2>Reservas recentes</h2><p>Pedidos aguardando retirada</p></div><button className="text-btn" onClick={()=>setPage('orders')}>Ver todas</button></div><OrderTable orders={data.orders.filter(o=>o.deliveryStatus==='Reservado'&&!o.isCanceled).slice(0,5)} onChange={changeOrder} onPay={setPaymentOrder} onEdit={setOrderEditor} onCancel={setCancelTarget} onDetails={setOrderDetails}/></div></>}
-      {page==='products'&&<><PageHeading title="Produtos" desc="Cadastre e organize os chocolates da sua loja." action={<div className="products-heading-actions"><button className="secondary" onClick={()=>void exportProductCatalogPdf()} disabled={!!catalogProgress}><FileText size={17}/> {catalogProgress?`Gerando ${catalogProgress.current}/${catalogProgress.total}`:'Catálogo'}</button><button className="primary" onClick={()=>openProduct()}><Plus size={18}/> Novo produto</button></div>}/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar por nome, categoria ou código..." value={search} onChange={e=>setSearch(e.target.value)}/></div><button className="secondary" onClick={()=>{setScanTarget('product');setScannerOpen(true)}}><ScanBarcode size={18}/> Ler código</button></div><div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Código de barras</th><th>Categoria</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>{filteredProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.updatedByName||p.createdByName||'Responsável não identificado'}</small></td><td>{p.barcode||'—'}</td><td>{p.category}</td><td>{money(p.cost)}</td><td><b>{money(p.price)}</b></td><td><span className={`badge ${p.stock<=p.minStock?'danger':'success'}`}>{p.stock} un.</span></td><td><button className="icon-btn" onClick={()=>openProduct(p)}><Pencil size={16}/></button></td></tr>)}</tbody></table>{!filteredProducts.length&&<Empty text="Nenhum produto cadastrado. Comece adicionando seu primeiro chocolate."/>}</div></div>{archivedProducts.length>0&&<div className="panel table-panel"><div className="panel-title"><div><h2>Produtos arquivados</h2><p>{archivedProducts.length} produto(s) sem estoque há mais de 90 dias. Histórico preservado.</p></div></div><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Arquivado em</th><th>Último estoque</th><th>Ação</th></tr></thead><tbody>{archivedProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.category}</small></td><td>{(p as any).archivedAt?new Date((p as any).archivedAt).toLocaleDateString('pt-BR'):'—'}</td><td>{p.stock} un.</td><td><button className="secondary small" onClick={async()=>{try{if(db){await setDoc(doc(db,'stores','doce-cacau','products',p.id),{archived:false,archivedAt:null,archiveReason:null,outOfStockSince:p.stock>0?null:new Date().toISOString()},{merge:true})}else{await persist({...data,products:data.products.map(x=>x.id===p.id?({...x,archived:false,archivedAt:null,outOfStockSince:x.stock>0?undefined:new Date().toISOString()} as Product):x)})}notify('Produto reativado com sucesso.')}catch(e){notify('Não foi possível reativar: '+(e as Error).message)}}}>Reativar produto</button></td></tr>)}</tbody></table></div></div>}</>}
+      {page==='products'&&<><PageHeading title="Produtos" desc="Cadastre e organize os chocolates da sua loja." action={<div className="products-heading-actions"><button className="secondary" onClick={()=>setPurchaseModal(true)}><PackagePlus size={17}/> Registrar compra</button><button className="secondary" onClick={()=>void exportProductCatalogPdf()} disabled={!!catalogProgress}><FileText size={17}/> {catalogProgress?`Gerando ${catalogProgress.current}/${catalogProgress.total}`:'Catálogo'}</button><button className="primary" onClick={()=>openProduct()}><Plus size={18}/> Novo produto</button></div>}/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar por nome, categoria ou código..." value={search} onChange={e=>setSearch(e.target.value)}/></div><button className="secondary" onClick={()=>{setScanTarget('product');setScannerOpen(true)}}><ScanBarcode size={18}/> Ler código</button></div><div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Código de barras</th><th>Categoria</th><th>Custo</th><th>Preço</th><th>Estoque</th><th></th></tr></thead><tbody>{filteredProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.updatedByName||p.createdByName||'Responsável não identificado'}</small></td><td>{p.barcode||'—'}</td><td>{p.category}</td><td>{money(p.cost)}</td><td><b>{money(p.price)}</b></td><td><span className={`badge ${p.stock<=p.minStock?'danger':'success'}`}>{p.stock} un.</span></td><td><button className="icon-btn" onClick={()=>openProduct(p)}><Pencil size={16}/></button></td></tr>)}</tbody></table>{!filteredProducts.length&&<Empty text="Nenhum produto cadastrado. Comece adicionando seu primeiro chocolate."/>}</div></div>{purchases.length>0&&<div className="panel table-panel purchase-history-panel"><div className="panel-title purchase-history-title"><div><h2>Histórico de compras</h2><p>Consulte as compras e abra cada registro para ver os produtos.</p></div><span className="badge info">{purchases.length} compra(s)</span></div><div className="table-wrap"><table><thead><tr><th>Data</th><th>Fornecedor</th><th>Quantidade de itens</th><th>Valor total</th></tr></thead><tbody>{purchases.slice(0,12).map(purchase=><tr key={purchase.id} className="purchase-history-row" tabIndex={0} role="button" onClick={()=>setSelectedPurchase(purchase)} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setSelectedPurchase(purchase)}}} title="Abrir detalhes da compra"><td>{new Date(`${purchase.date}T12:00:00`).toLocaleDateString('pt-BR')}</td><td>{purchase.supplier||'Não informado'}</td><td>{purchase.items.reduce((sum,item)=>sum+item.quantity,0)}</td><td><b>{money(purchase.total)}</b></td></tr>)}</tbody></table></div></div>}{archivedProducts.length>0&&<div className="panel table-panel"><div className="panel-title"><div><h2>Produtos arquivados</h2><p>{archivedProducts.length} produto(s) sem estoque há mais de 90 dias. Histórico preservado.</p></div></div><div className="table-wrap"><table><thead><tr><th>Produto</th><th>Arquivado em</th><th>Último estoque</th><th>Ação</th></tr></thead><tbody>{archivedProducts.map(p=><tr key={p.id}><td><b>{p.name}</b><small>{p.brand} · {p.category}</small></td><td>{(p as any).archivedAt?new Date((p as any).archivedAt).toLocaleDateString('pt-BR'):'—'}</td><td>{p.stock} un.</td><td><button className="secondary small" onClick={async()=>{try{if(db){await setDoc(doc(db,'stores','doce-cacau','products',p.id),{archived:false,archivedAt:null,archiveReason:null,outOfStockSince:p.stock>0?null:new Date().toISOString()},{merge:true})}else{await persist({...data,products:data.products.map(x=>x.id===p.id?({...x,archived:false,archivedAt:null,outOfStockSince:x.stock>0?undefined:new Date().toISOString()} as Product):x)})}notify('Produto reativado com sucesso.')}catch(e){notify('Não foi possível reativar: '+(e as Error).message)}}}>Reativar produto</button></td></tr>)}</tbody></table></div></div>}</>}
       {page==='pos'&&<><PageHeading title="Frente de caixa" desc="Registre vendas e reservas de forma rápida."/><div className="pos-layout"><div className="panel"><div className="panel-title"><div><h2>Adicionar produtos</h2><p>Busque pelo nome ou leia um código de barras.</p></div><div className="pos-actions"><button className="secondary" onClick={()=>setPickerOpen(v=>!v)}><Package size={18}/>{pickerOpen?'Ocultar produtos':'Ver produtos'}</button><button className="secondary" onClick={()=>{setScanTarget('cart');setScannerOpen(true)}}><ScanBarcode size={18}/> Câmera</button></div></div><div className="product-search-area"><div className="search"><Search/><input placeholder="Toque para buscar ou digite o produto..." value={search} onFocus={()=>setPickerOpen(true)} onChange={e=>{setSearch(e.target.value);setPickerOpen(true)}}/></div><div className={`product-picker ${pickerOpen?'open':''}`}>{activeProducts.filter(p=>(p.name+' '+p.barcode).toLowerCase().includes(search.toLowerCase())).map(p=><button className="picker-item" key={p.id} onClick={()=>addToCart(p)} disabled={p.stock<=0}><span className="product-thumb">🍫</span><span><b>{p.name}</b><small>{p.stock} disponíveis</small></span><strong>{money(p.price)}</strong><Plus size={17}/></button>)}</div></div></div><div className="panel cart-panel"><div className="panel-title"><div><h2>Seu pedido</h2><p>{cart.reduce((s,i)=>s+i.quantity,0)} itens no carrinho</p></div><button className="text-btn" onClick={()=>setCart([])}>Limpar</button></div>{cart.map(i=><div className="cart-item" key={i.productId}><div><b>{i.name}</b><small>{money(i.unitPrice)} cada</small></div><div className="qty"><button onClick={()=>setCart(c=>c.flatMap(x=>x.productId!==i.productId?[x]:x.quantity>1?[{...x,quantity:x.quantity-1}]:[]))}><Minus size={13}/></button><b>{i.quantity}</b><button onClick={()=>setCart(c=>c.map(x=>x.productId===i.productId?{...x,quantity:x.quantity+1}:x))}><Plus size={13}/></button></div><strong>{money(i.quantity*i.unitPrice)}</strong></div>)}{!cart.length&&<Empty text="Adicione produtos para iniciar a venda."/>}<div className="cart-total"><span>Total</span><strong>{money(total)}</strong></div><button className="primary full" disabled={!cart.length} onClick={()=>setModal('order')}>Continuar pedido</button></div></div></>}
       {page==='orders'&&<><PageHeading title="Vendas e reservas" desc="Acompanhe pagamentos, retiradas e responsáveis."/><div className="toolbar"><div className="search"><Search/><input placeholder="Buscar cliente, vendedor ou pedido..." value={search} onChange={e=>setSearch(e.target.value)}/></div><div className="filter-count">{data.orders.length} pedidos</div></div><div className="panel table-panel"><OrderTable orders={filteredOrders} onChange={changeOrder} onPay={setPaymentOrder} onEdit={setOrderEditor} onCancel={setCancelTarget} onDetails={setOrderDetails}/></div></>}
       {page==='stock'&&<><PageHeading title="Controle de estoque" desc="Entradas, saídas e histórico de movimentações."/>
@@ -1027,30 +1325,83 @@ export default function App() {
         const sellers=orders.reduce((a,o)=>{a[o.seller]??={count:0,total:0,received:0};a[o.seller].count++;a[o.seller].total+=o.total;a[o.seller].received+=sumOrderPayments(o);return a},{} as Record<string,{count:number,total:number,received:number}>)
         return <div className="reports-print-area">
           <PageHeading title="Relatórios" desc="Vendas e recebimentos no período selecionado." action={<div className="report-actions"><button className="secondary" onClick={exportReportCsv}><FileSpreadsheet size={16}/> Exportar Excel</button><button type="button" className="primary" onClick={exportReportPdf}><FileText size={16}/> Exportar PDF</button></div>}/>
+          <div className="report-tabs"><button type="button" className={reportView==='general'?'active':''} onClick={()=>setReportView('general')}>Relatórios gerais</button><button type="button" className={reportView==='purchases'?'active':''} onClick={()=>setReportView('purchases')}>Desempenho das compras</button></div>
+          {reportView==='purchases'&&(()=>{
+            const rows=purchases.filter(p=>(!reportFrom||p.date>=reportFrom)&&(!reportTo||p.date<=reportTo)).map(p=>{
+              const batchesForPurchase=stockBatches.filter(b=>b.purchaseId===p.id)
+              const remaining=batchesForPurchase.reduce((sum,b)=>sum+Math.max(0,Number(b.remainingQuantity)||0),0)
+              const remainingCost=batchesForPurchase.reduce((sum,b)=>sum+Math.max(0,Number(b.remainingQuantity)||0)*Math.max(0,Number(b.unitCost)||0),0)
+              let soldQty=0,revenue=0,costSold=0
+              data.orders.filter(o=>!o.isCanceled).forEach(order=>{
+                const orderItems=order.items||[]
+                const grossSubtotal=orderItems.reduce((sum,item)=>sum+Math.max(0,Number(item.unitPrice)||0)*Math.max(0,Number(item.quantity)||0),0)
+                const recordedSubtotal=Number.isFinite(Number(order.subtotal))?Number(order.subtotal):grossSubtotal
+                const discount=Math.max(0,Number(order.discount)||Math.max(0,grossSubtotal-recordedSubtotal))
+                orderItems.forEach(item=>{
+                  const itemGross=Math.max(0,Number(item.unitPrice)||0)*Math.max(0,Number(item.quantity)||0)
+                  const itemDiscount=grossSubtotal>0?discount*(itemGross/grossSubtotal):0
+                  const netUnitPrice=Math.max(0,itemGross-itemDiscount)/Math.max(1,Number(item.quantity)||0)
+                  ;(item.lotAllocations||[]).filter(a=>a.purchaseId===p.id).forEach(a=>{
+                    const q=Math.max(0,Number(a.quantity)||0)
+                    soldQty+=q;revenue+=q*netUnitPrice;costSold+=q*(Number(a.unitCost)||0)
+                  })
+                })
+              })
+              const invested=Number(p.total)||0
+              const expectedRevenue=p.items.every(i=>Number.isFinite(Number(i.salePrice)))?p.items.reduce((sum,i)=>sum+i.quantity*(Number(i.salePrice)||0),0):null
+              const expectedProfit=expectedRevenue===null?null:expectedRevenue-invested
+              const realizedProfit=revenue-costSold
+              const remainingPotential=p.items.every(i=>Number.isFinite(Number(i.salePrice)))?p.items.reduce((sum,i)=>{
+                const batch=batchesForPurchase.find(b=>b.id===i.batchId)
+                return sum+(Math.max(0,Number(batch?.remainingQuantity)||0)*(Number(i.salePrice)||0))
+              },0):null
+              const progressQty=p.items.reduce((sum,i)=>sum+i.quantity,0)
+              return {purchase:p,invested,soldQty,revenue,costSold,realizedProfit,remaining,remainingCost,remainingPotential,expectedRevenue,expectedProfit,progress:progressQty?soldQty/progressQty*100:0}
+            })
+            const totals=rows.reduce((acc,r)=>({invested:acc.invested+r.invested,revenue:acc.revenue+r.revenue,realizedProfit:acc.realizedProfit+r.realizedProfit,remainingCost:acc.remainingCost+r.remainingCost}),{invested:0,revenue:0,realizedProfit:0,remainingCost:0})
+            return <div className="panel"><div className="panel-title"><div><h2>Desempenho das compras</h2><p>Compare o investimento de cada compra com as vendas vinculadas aos seus lotes FIFO. Compras antigas sem preço de venda histórico aparecem sem previsão.</p></div></div>
+              <div className="stats-grid purchase-performance-summary">
+                <Stat icon={<Wallet/>} label="Total investido" value={money(totals.invested)} hint={`${rows.length} compra(s) no período`}/>
+                <Stat icon={<ShoppingCart/>} label="Faturamento gerado" value={money(totals.revenue)} hint="Vendas vinculadas aos lotes FIFO"/>
+                <Stat icon={<TrendingUp/>} label="Lucro realizado" value={money(totals.realizedProfit)} hint="Faturamento menos custo vendido"/>
+                <Stat icon={<Package/>} label="Estoque restante" value={money(totals.remainingCost)} hint="Valor pelo custo dos lotes disponíveis"/>
+              </div>
+              {rows.length?<div className="table-wrap"><table><thead><tr><th>Compra / fornecedor</th><th>Investimento</th><th>Vendido</th><th>Faturamento</th><th>Lucro realizado</th><th>Estoque restante</th><th>Lucro previsto</th><th>Lucro previsto realizado</th></tr></thead><tbody>
+                {rows.map(r=><tr key={r.purchase.id}><td><b>{new Date(r.purchase.date+'T12:00:00').toLocaleDateString('pt-BR')}</b><small>{r.purchase.supplier||'Fornecedor não informado'} · {r.purchase.items.length} produto(s)</small></td><td>{money(r.invested)}</td><td>{r.soldQty} un. ({r.progress.toFixed(0)}%)</td><td>{money(r.revenue)}</td><td><b>{money(r.realizedProfit)}</b></td><td>{r.remaining} un.{r.remainingPotential!==null&&<small>Potencial de venda: {money(r.remainingPotential)}</small>}</td><td>{r.expectedProfit===null?'Sem histórico':money(r.expectedProfit)}</td><td>{r.expectedProfit===null||r.expectedProfit<=0?'—':`${(r.realizedProfit/r.expectedProfit*100).toFixed(1).replace('.',',')}%`}</td></tr>)}
+              </tbody></table></div>:<Empty text="Nenhuma compra encontrada no período selecionado."/>}
+              <p className="muted-note">O lucro realizado considera somente vendas não estornadas e custos registrados nas alocações FIFO. O lucro previsto usa o preço de venda salvo na compra. Compras anteriores à implantação desse histórico não recebem estimativas retroativas.</p>
+            </div>
+          })()}
+          {reportView==='general'&&<>
           <div className="panel report-period"><div className="panel-title"><div><h2>Período do relatório</h2><p>Escolha as datas para atualizar os indicadores e as exportações.</p></div></div><div className="report-date-fields"><label>Data inicial<input type="date" value={reportFrom} max={reportTo||undefined} onChange={e=>setReportFrom(e.target.value)}/></label><label>Data final<input type="date" value={reportTo} min={reportFrom||undefined} onChange={e=>setReportTo(e.target.value)}/></label></div></div>
+          <details className="report-collapsible"><summary><span><b>Indicadores de vendas e recebimentos</b><small>Vendas válidas, estornos, vendas líquidas e total recebido</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="stats-grid">
             <Stat icon={<Wallet/>} label="Vendas válidas" value={money(sold)} hint={`${orders.length} pedidos não estornados`}/>
             <Stat icon={<Undo2/>} label="Total estornado" value={money(canceled)} hint={`${cancellations.length} estorno(s) no período`}/>
             <Stat icon={<TrendingUp/>} label="Vendas líquidas" value={money(net)} hint="Vendas válidas menos estornos"/>
             <Stat icon={<Check/>} label="Total recebido" value={money(received)} hint="Pagamentos de vendas válidas"/>
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Indicadores operacionais</b><small>Saldo a receber e pedidos entregues</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="stats-grid">
             <Stat icon={<AlertTriangle/>} label="Saldo a receber" value={money(pending)} hint="Somente pedidos não estornados"/>
             <Stat icon={<CalendarDays/>} label="Pedidos entregues" value={String(orders.filter(o=>o.deliveryStatus==='Entregue').length)} hint="Entregas concluídas"/>
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Indicadores de custos e lucratividade</b><small>Custo dos produtos, lucro bruto, margem e custos estimados</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="stats-grid">
             <Stat icon={<Package/>} label="Custo dos produtos" value={money(profitReport.totalCost)} hint="Custo histórico ou estimado"/>
             <Stat icon={<TrendingUp/>} label="Lucro bruto" value={profitReport.profit===null?'Incompleto':money(profitReport.profit)} hint={profitReport.missingQuantity?'Há itens sem custo disponível':'Venda líquida dos produtos menos custos'}/>
             <Stat icon={<BarChart3/>} label="Margem bruta" value={profitReport.margin===null?'—':`${profitReport.margin.toFixed(1).replace('.',',')}%`} hint="Lucro bruto ÷ venda líquida dos produtos"/>
             <Stat icon={<AlertTriangle/>} label="Custo estimado" value={`${profitReport.estimatedQuantity} un.`} hint={`${profitReport.missingQuantity} un. sem custo disponível`}/>
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Lucro por produto</b><small>Venda líquida, custo e lucro dos itens vendidos</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="panel">
             <div className="panel-title"><div><h2>Lucro por produto</h2><p>Venda líquida, custo e lucro dos itens vendidos no período.</p></div></div>
             {profitReport.products.length?<div className="table-wrap"><table><thead><tr><th>Produto</th><th>Quantidade</th><th>Venda líquida</th><th>Custo</th><th>Lucro</th></tr></thead><tbody>
               {profitReport.products.map(p=><tr key={p.productId}><td><b>{p.name}</b>{p.estimatedQuantity>0&&<small>Custo atual estimado em {p.estimatedQuantity} unidade(s)</small>}{p.missingQuantity>0&&<small>Sem custo cadastrado para {p.missingQuantity} unidade(s)</small>}</td><td>{p.quantity}</td><td>{money(p.revenue)}</td><td>{money(p.cost)}</td><td><b>{p.missingQuantity?'Incompleto':money(p.profit)}</b></td></tr>)}
             </tbody></table></div>:<Empty text="Nenhuma venda de produto neste período."/>}
             {(profitReport.estimatedQuantity>0||profitReport.missingQuantity>0)&&<p className="muted-note">Vendas antigas sem custo histórico usam o custo atual do cadastro como estimativa. Itens sem custo disponível não entram no cálculo do lucro total.</p>}
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Resumo por forma de pagamento e funcionário</b><small>Recebimentos e vendas agrupados</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="grid-two report-grids">
             <div className="panel"><div className="panel-title"><div><h2>Recebimentos por forma de pagamento</h2><p>Valores registrados no período</p></div></div>
               {Object.entries(methods).length?Object.entries(methods).sort((a,b)=>b[1]-a[1]).map(([method,value])=><div className="activity" key={method}><div><b>{method}</b></div><strong>{money(value)}</strong></div>):<Empty text="Nenhum recebimento neste período."/>}
@@ -1058,24 +1409,29 @@ export default function App() {
             <div className="panel"><div className="panel-title"><div><h2>Vendas por funcionário</h2><p>Pedidos, valor vendido e recebido</p></div></div>
               {Object.entries(sellers).length?Object.entries(sellers).map(([name,v])=><div className="activity" key={name}><div><b>{name}</b><small>{v.count} pedidos · Recebido {money(v.received)}</small></div><strong>{money(v.total)}</strong></div>):<Empty text="Nenhuma venda neste período."/>}
             </div>
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Detalhamento das vendas</b><small>Pedidos, valores, pagamentos e entrega</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="panel"><div className="panel-title"><div><h2>Detalhamento das vendas</h2><p>Pedidos, valores, pagamentos e entrega</p></div></div>
             <div className="table-wrap"><table><thead><tr><th>Pedido / Cliente</th><th>Data</th><th>Vendedor</th><th>Total</th><th>Recebido</th><th>Saldo</th><th>Pagamento</th><th>Entrega</th></tr></thead><tbody>
               {orders.map(o=><tr key={o.id}><td><b>{o.customer||'Cliente não informado'}</b><small>#{o.id.slice(0,8)}</small></td><td>{new Date(o.createdAt).toLocaleDateString('pt-BR')}</td><td>{o.seller}<small>{o.updatedByName?`Última alteração: ${o.updatedByName}`:'Cadastro original'}</small></td><td>{money(o.total)}</td><td>{money(sumOrderPayments(o))}</td><td>{money(Math.max(0,o.total-sumOrderPayments(o)))}</td><td>{o.paymentStatus}</td><td>{o.deliveryStatus}</td></tr>)}
             </tbody></table></div>
             {!orders.length&&<Empty text="Nenhum pedido encontrado neste período."/>}
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Estornos de vendas</b><small>Vendas canceladas, valores e produtos devolvidos</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="panel"><div className="panel-title"><div><h2>Estornos de vendas</h2><p>Estornos registrados no período, com valor negativo para conferência.</p></div></div>
             {cancellations.length?<div className="table-wrap"><table><thead><tr><th>Pedido / Cliente</th><th>Data do estorno</th><th>Responsável</th><th>Valor estornado</th><th>Motivo</th><th>Produtos devolvidos</th></tr></thead><tbody>
               {cancellations.map(o=><tr key={`cancel-${o.id}`}><td><b>{o.customer||'Cliente não informado'}</b><small>#{o.id.slice(0,8)}</small></td><td>{new Date(o.canceledAt||o.createdAt).toLocaleString('pt-BR')}</td><td>{o.canceledByName||o.updatedByName||'—'}</td><td><b style={{color:"#b4534b"}}>− {money(o.total)}</b></td><td>{o.cancelReason||'—'}</td><td>{o.items.map(i=>`${i.name} × ${i.quantity}`).join(', ')}</td></tr>)}
             </tbody></table></div>:<Empty text="Nenhum estorno registrado neste período."/>}
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Recebimentos preservados em vendas estornadas</b><small>Histórico dos pagamentos de vendas canceladas</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="panel"><div className="panel-title"><div><h2>Recebimentos preservados em vendas estornadas</h2><p>Histórico original dos pagamentos; não são somados ao total recebido das vendas válidas.</p></div></div>
             {cancellations.some(o=>(o.payments||[]).length>0)?cancellations.flatMap(o=>(o.payments||[]).map(p=>({...p,order:o}))).sort((a,b)=>b.date.localeCompare(a.date)).map(p=><div className="activity" key={`canceled-payment-${p.order.id}-${p.id}`}><div><b>{money(p.amount)} · {p.order.customer||'Cliente não informado'}</b><small>Pedido #{p.order.id.slice(0,8)} · {p.method} · {p.user} · Venda estornada</small></div><strong>{p.order.canceledByName||p.order.updatedByName||'—'}</strong></div>):<Empty text="Não há pagamentos preservados em vendas estornadas neste período."/>}
-          </div>
+          </div></details>
+          <details className="report-collapsible"><summary><span><b>Histórico de recebimentos</b><small>Baixas registradas, forma de pagamento e responsável</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="panel"><div className="panel-title"><div><h2>Histórico de recebimentos</h2><p>Cada baixa registrada, com forma de pagamento e responsável</p></div></div>
             {receipts.length?receipts.map(p=><div className="activity" key={p.id}><div><b>{money(p.amount)} · {p.order.customer||'Cliente não informado'}</b><small>Pedido #{p.order.id.slice(0,8)} · {p.method} · {p.user} · {new Date(p.date).toLocaleString('pt-BR')}</small></div></div>):<Empty text="Nenhum recebimento registrado neste período."/>}
-          </div>
+          </div></details>
+          </>}
         </div>
       })()}
       {page==='catalogo'&&<>
@@ -1126,7 +1482,9 @@ export default function App() {
         </div>
       </>}
     </section></main>
-    {modal==='product'&&<ProductForm product={editing} onClose={()=>setModal(null)} onSave={saveProduct} onScan={()=>{setScanTarget('product');setScannerOpen(true)}} scannedBarcode={scannedBarcode} onLookup={lookupBarcode} notify={notify}/>}
+    {purchaseModal&&<PurchaseForm products={activeProducts} onClose={()=>setPurchaseModal(false)} onSave={saveStockPurchase} onCreateProduct={createProductForPurchase} onScanBarcode={()=>{setScannedBarcode('');setScanTarget('product');setScannerOpen(true)}} scannedBarcode={scannedBarcode}/>}
+    {selectedPurchase&&<PurchaseDetails purchase={selectedPurchase} batches={stockBatches} onClose={()=>setSelectedPurchase(null)} onDeleteTest={()=>void deleteTestPurchase(selectedPurchase)}/>}
+    {modal==='product'&&<ProductForm product={editing} onClose={()=>setModal(null)} onSave={saveProduct} onDelete={deleteProduct} onScan={()=>{setScanTarget('product');setScannerOpen(true)}} scannedBarcode={scannedBarcode} onLookup={lookupBarcode} notify={notify}/>}
     {scannerOpen&&<Scanner onClose={()=>setScannerOpen(false)} onScan={findBarcode}/>}
     {modal==='stock'&&editing&&<StockForm product={editing} onClose={()=>setModal(null)} onSave={adjustStock}/>}
     {modal==='order'&&<OrderForm total={total} pixSettings={lojaSettings} onClose={()=>setModal(null)} onSave={finishOrder}/>}
@@ -1176,13 +1534,52 @@ function PaymentForm({order,onClose,onSave}:{order:Order;onClose:()=>void;onSave
   <div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={amount<=0||amount>remaining+0.001} onClick={()=>onSave(order,amount,method)}>Confirmar recebimento</button></div>
  </Modal>
 }
-function ProductForm({product,onClose,onSave,onScan,scannedBarcode,onLookup,notify}:{product:Product|null;onClose:()=>void;onSave:(p:Product)=>void;onScan:()=>void;scannedBarcode:string;onLookup:(c:string)=>Promise<{name:string;brand:string;image:string}|null>;notify:(s:string)=>void}){
+function PurchaseForm({products,onClose,onSave,onCreateProduct,onScanBarcode,scannedBarcode}:{products:Product[];onClose:()=>void;onSave:(p:{date:string;supplier:string;invoice:string;notes:string;items:{productId:string;quantity:number;unitCost:number;salePrice:number}[]})=>void;onCreateProduct:(p:{name:string;category:string;brand:string;barcode:string;price:number;unitCost:number;cacauShowCode?:string})=>Promise<Product>;onScanBarcode:()=>void;scannedBarcode:string}){
+ const [date,setDate]=useState(new Date().toLocaleDateString('en-CA'))
+ const [supplier,setSupplier]=useState(''),[invoice,setInvoice]=useState(''),[notes,setNotes]=useState('')
+ const [productId,setProductId]=useState(''),[quantity,setQuantity]=useState(1),[unitCost,setUnitCost]=useState(0),[salePrice,setSalePrice]=useState(0)
+ const [items,setItems]=useState<{productId:string;quantity:number;unitCost:number;salePrice:number}[]>([])
+ const [editingIndex,setEditingIndex]=useState<number|null>(null)
+ const [showNewProduct,setShowNewProduct]=useState(false)
+ const [newName,setNewName]=useState(''),[newCategory,setNewCategory]=useState('Bombons'),[newBrand,setNewBrand]=useState(''),[newBarcode,setNewBarcode]=useState(''),[newPrice,setNewPrice]=useState(0)
+ const [creating,setCreating]=useState(false)
+ const [duplicateNotice,setDuplicateNotice]=useState('')
+ const [showCacauImport,setShowCacauImport]=useState(false)
+ useEffect(()=>{if(scannedBarcode)setNewBarcode(scannedBarcode)},[scannedBarcode])
+ const selected=products.find(p=>p.id===productId)
+ const total=items.reduce((sum,item)=>sum+item.quantity*item.unitCost,0)
+ function add(){
+   if(!selected||!Number.isInteger(quantity)||quantity<1)return
+   const duplicateIndex=items.findIndex((item,index)=>item.productId===productId&&index!==editingIndex)
+   if(duplicateIndex>=0){setDuplicateNotice(`${selected.name} já foi adicionado a esta compra. Edite a linha existente.`);return}
+   setItems(old=>editingIndex===null?[...old,{productId,quantity,unitCost,salePrice}]:old.map((item,index)=>index===editingIndex?{productId,quantity,unitCost,salePrice}:item))
+   setEditingIndex(null);setProductId('');setQuantity(1);setUnitCost(0)
+ }
+ function editItem(index:number){const item=items[index];setEditingIndex(index);setProductId(item.productId);setQuantity(item.quantity);setUnitCost(item.unitCost);setSalePrice(item.salePrice??0);setShowNewProduct(false)}
+ function removeItem(index:number){setItems(old=>old.filter((_,i)=>i!==index));if(editingIndex===index){setEditingIndex(null);setProductId('');setQuantity(1);setUnitCost(0);setSalePrice(0)}else if(editingIndex!==null&&editingIndex>index)setEditingIndex(editingIndex-1)}
+ async function createAndAdd(){if(!newName.trim()){return}if(!Number.isInteger(quantity)||quantity<1)return;setCreating(true);try{const product=await onCreateProduct({name:newName,category:newCategory,brand:newBrand,barcode:newBarcode,price:newPrice,unitCost});setItems(old=>[...old,{productId:product.id,quantity,unitCost,salePrice:newPrice}]);setProductId(product.id);setNewName('');setNewBrand('');setNewBarcode('');setNewPrice(0);setShowNewProduct(false);setQuantity(1)}catch(error){window.alert(error instanceof Error?error.message:'Não foi possível cadastrar o produto.')}finally{setCreating(false)}}
+ return <><Modal title="Registrar compra de produtos" onClose={onClose} wide><div className="form-grid"><label>Data da compra<input type="date" value={date} onChange={e=>setDate(e.target.value)} required/></label><label>Fornecedor (opcional)<input value={supplier} onChange={e=>setSupplier(e.target.value)} placeholder="Nome do fornecedor"/></label><label>Número da nota (opcional)<input value={invoice} onChange={e=>setInvoice(e.target.value)} placeholder="NF / referência"/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)} placeholder="Frete, condições ou detalhes da compra"/></label></div>
+ <div className="purchase-new-product-toggle"><button type="button" className="secondary" onClick={()=>setShowCacauImport(true)}><FileText size={16}/> Importar compra pelo Extrato Cacau Show</button></div>
+ <div className="purchase-add-row"><label>Produto<select value={productId} onChange={e=>{setProductId(e.target.value);const p=products.find(x=>x.id===e.target.value);setUnitCost(Number(p?.cost)||0);setSalePrice(Number(p?.price)||0)}}><option value="">Selecione um produto</option>{products.map(p=><option key={p.id} value={p.id}>{p.name} · estoque {p.stock}</option>)}</select></label><label>Quantidade<input type="number" min="1" step="1" value={quantity} onChange={e=>setQuantity(Math.max(1,Math.floor(Number(e.target.value)||1)))}/></label><label>Custo unitário<CurrencyInput value={unitCost} onChange={setUnitCost}/></label><label>Preço de venda<CurrencyInput value={salePrice} onChange={setSalePrice}/></label><button type="button" className="secondary" onClick={add} disabled={!selected}>{editingIndex===null?<><Plus size={16}/> Adicionar</>:<><Pencil size={16}/> Salvar edição</>}</button>{editingIndex!==null&&<button type="button" className="text-btn" onClick={()=>{setEditingIndex(null);setProductId('');setQuantity(1);setUnitCost(0);setSalePrice(0)}}>Cancelar edição</button>}</div>
+ <div className="purchase-new-product-toggle"><button type="button" className="text-btn" onClick={()=>setShowNewProduct(v=>!v)}><Plus size={15}/>{showNewProduct?'Fechar cadastro':'Produto ainda não cadastrado? Cadastrar agora'}</button></div>
+ {showNewProduct&&<div className="purchase-new-product"><div className="purchase-new-product-heading"><b>Novo produto</b><small>Será criado sem estoque. A quantidade só entra quando a compra for confirmada.</small></div><div className="form-grid"><label className="span-2">Nome do produto<input value={newName} onChange={e=>setNewName(e.target.value)} placeholder="Nome do chocolate ou produto"/></label><label>Categoria<input value={newCategory} onChange={e=>setNewCategory(e.target.value)}/></label><label>Marca<input value={newBrand} onChange={e=>setNewBrand(e.target.value)} placeholder="Marca (opcional)"/></label><div className="barcode-field purchase-new-barcode-field"><label>Código de barras (opcional)<input value={newBarcode} onChange={e=>setNewBarcode(e.target.value)} placeholder="EAN / GTIN"/></label><button type="button" className="secondary" onClick={onScanBarcode} title="Ler código com a câmera"><ScanBarcode size={17}/> Câmera</button></div><label>Preço de venda<CurrencyInput value={newPrice} onChange={setNewPrice}/></label><label>Custo unitário da compra<CurrencyInput value={unitCost} onChange={setUnitCost}/></label></div><div className="purchase-new-product-actions"><button type="button" className="secondary" onClick={()=>setShowNewProduct(false)}>Cancelar</button><button type="button" className="primary" disabled={!newName.trim()||creating} onClick={()=>void createAndAdd()}>{creating?'Cadastrando...':'Cadastrar e adicionar à compra'}</button></div></div>}
+ <div className="table-wrap purchase-items-table"><table><thead><tr><th>Produto</th><th>Quantidade</th><th>Custo unitário</th><th>Preço de venda</th><th>Total</th><th></th></tr></thead><tbody>{items.map((item,index)=>{const p=products.find(x=>x.id===item.productId);return <tr key={`${item.productId}-${index}`}><td><b>{p?.name||'Produto'}</b></td><td>{item.quantity}</td><td>{money(item.unitCost)}</td><td>{money(item.salePrice)}</td><td>{money(item.quantity*item.unitCost)}</td><td><div className="actions"><button type="button" className="icon-btn" title="Editar item" onClick={()=>editItem(index)}><Pencil size={15}/></button><button type="button" className="icon-btn danger-action" title="Remover item" onClick={()=>removeItem(index)}><Trash2 size={15}/></button></div></td></tr>})}</tbody></table>{!items.length&&<Empty text="Adicione os produtos que chegaram nesta compra."/>}</div><div className="purchase-total"><span>Valor total da compra</span><strong>{money(total)}</strong></div><div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={!items.length||!date} onClick={()=>onSave({date,supplier,invoice,notes,items})}>Registrar compra e atualizar estoque</button></div></Modal>{showCacauImport&&<CacauShowImport products={products} onCreateProduct={onCreateProduct} onClose={()=>setShowCacauImport(false)} onApply={async(imported,mappings)=>{const repeated=imported.find(item=>items.some(existing=>existing.productId===item.productId));if(repeated){setDuplicateNotice("Este produto já está na compra manual. Remova a linha existente antes de importar para evitar duplicidade.");return}try{for(const mapping of mappings){const product=products.find(p=>p.id===mapping.productId);if(!product)continue;const codes=[...new Set([...(Array.isArray((product as any).cacauShowCodes)?(product as any).cacauShowCodes:[]),...(product.cacauShowCode?[product.cacauShowCode]:[]),...mapping.codes])];if(db&&auth?.currentUser){await setDoc(doc(db,'stores','doce-cacau','products',product.id),{cacauShowCodes:codes,updatedAt:serverTimestamp(),updatedBy:auth.currentUser.uid,updatedByName:auth.currentUser.displayName||auth.currentUser.email||'Usuário'},{merge:true})}}setItems(old=>[...old,...imported]);setSupplier("Cacau Show");setInvoice("Pedido Cacau Show");setNotes("Importado do Extrato do Pedido Cacau Show.");setShowCacauImport(false)}catch(error){setDuplicateNotice('Não foi possível salvar os códigos Cacau Show: '+(error as Error).message)}}}/>
+}{duplicateNotice&&<Modal title="Produto já adicionado" onClose={()=>setDuplicateNotice('')}><div className="notice"><div><b>Atenção</b><p>{duplicateNotice}</p></div></div><div className="modal-actions"><button type="button" className="primary" onClick={()=>setDuplicateNotice('')}>Entendi</button></div></Modal>}</>
+}
+
+function PurchaseDetails({purchase,batches,onClose,onDeleteTest}:{purchase:StockPurchase;batches:StockBatch[];onClose:()=>void;onDeleteTest:()=>void}){
+ const quantity=purchase.items.reduce((sum,item)=>sum+item.quantity,0)
+ return <Modal title="Detalhes da compra" onClose={onClose} wide><div className="purchase-detail-summary"><div><small>Data da compra</small><b>{new Date(`${purchase.date}T12:00:00`).toLocaleDateString('pt-BR')}</b></div><div><small>Fornecedor</small><b>{purchase.supplier||'Não informado'}</b></div><div><small>Nota / referência</small><b>{purchase.invoice||'—'}</b></div><div><small>Quantidade de itens</small><b>{quantity}</b></div></div>{purchase.notes&&<div className="notice purchase-detail-notes"><div><b>Observações</b><p>{purchase.notes}</p></div></div>}<div className="table-wrap purchase-detail-table"><table><thead><tr><th>Produto</th><th>Quantidade</th><th>Custo unitário</th><th>Saldo do lote</th><th>Subtotal</th></tr></thead><tbody>{purchase.items.map((item,index)=><tr key={`${item.batchId}-${index}`}><td><b>{item.productName}</b></td><td>{item.quantity}</td><td>{money(item.unitCost)}</td><td>{(()=>{const batch=batches.find(entry=>entry.id===item.batchId);return batch?`${batch.remainingQuantity} de ${batch.initialQuantity} un.`:'Lote não localizado'})()}</td><td>{money(item.totalCost)}</td></tr>)}</tbody></table></div><div className="purchase-total"><span>Valor total da compra</span><strong>{money(purchase.total)}</strong></div><div className="modal-actions">{/^teste\b/i.test(String(purchase.supplier||'').trim())&&<button type="button" className="secondary danger-action" onClick={onDeleteTest}><Trash2 size={16}/> Excluir compra de teste</button>}<button className="primary" onClick={onClose}>Fechar</button></div></Modal>
+}
+
+function ProductForm({product,onClose,onSave,onDelete,onScan,scannedBarcode,onLookup,notify}:{product:Product|null;onClose:()=>void;onSave:(p:Product)=>void;onDelete:(p:Product)=>void;onScan:()=>void;scannedBarcode:string;onLookup:(c:string)=>Promise<{name:string;brand:string;image:string}|null>;notify:(s:string)=>void}){
  const [p,setP]=useState<Product>(product||{id:uid(),name:'',barcode:'',category:'Bombons',brand:'Cacau Show',cost:0,price:0,stock:0,minStock:2,expiry:'',image:''})
  const [loading,setLoading]=useState(false)
  const [uploadingImage,setUploadingImage]=useState(false)
  const [driveConnected,setDriveConnected]=useState<boolean|null>(null)
  const [drivePreview,setDrivePreview]=useState('')
  const [drivePreview2,setDrivePreview2]=useState('')
+ const [confirmDelete,setConfirmDelete]=useState(false)
  useEffect(()=>{
    let active=true;const objectUrls:string[]=[]
    const loadPreview=async(fileId:string|undefined,setPreview:(value:string)=>void)=>{
@@ -1208,7 +1605,19 @@ function ProductForm({product,onClose,onSave,onScan,scannedBarcode,onLookup,noti
  async function uploadProductImage(file?:File,slot:'principal'|'adicional'='principal'){if(!file)return;try{setUploadingImage(true);const token=await auth.currentUser?.getIdToken();if(!token)throw new Error('Entre novamente no sistema.');const body=new FormData();body.append('image',file);body.append('productId',p.id);body.append('slot',slot);const r=await fetch('/api/drive/upload',{method:'POST',headers:{Authorization:`Bearer ${token}`},body});const v=await r.json();if(!r.ok)throw new Error(v.error||'Falha ao enviar foto.');setP(x=>slot==='principal'?({...x,image:'',driveFileId:v.fileId}):({...x,driveFileId2:v.fileId}));setDriveConnected(true);notify(slot==='principal'?'Foto principal enviada ao Google Drive.':'Foto adicional enviada ao Google Drive.')}catch(e){notify((e as Error).message)}finally{setUploadingImage(false)}}
  async function lookup(){if(!p.barcode){notify('Informe ou leia o código primeiro.');return}setLoading(true);const found=await onLookup(p.barcode);if(found){setP(x=>({...x,name:x.name||found.name,brand:x.brand||found.brand,image:x.image||found.image}));notify('Dados encontrados. Confira antes de salvar.')}else notify('Não encontramos esse código. Preencha manualmente.');setLoading(false)}
  function field(k:keyof Product,label:string,type='text'){return <label>{label}{(k==='cost'||k==='price')?<CurrencyInput value={Number(p[k])||0} onChange={v=>setP(x=>({...x,[k]:v}))}/>:<input type={type} value={String(p[k]??'')} onChange={e=>setP(x=>({...x,[k]:type==='number'?Number(e.target.value):e.target.value}))}/>}</label>}
- return <Modal title={product?'Editar produto':'Cadastrar produto'} onClose={onClose} wide><div className="product-image-gallery-form"><div className="product-image-upload"><div className="product-image-preview">{(drivePreview||p.image)?<img src={drivePreview||p.image} alt={p.name||'Foto principal do produto'}/>:<Package size={28}/>}</div><div className="product-image-actions"><b>Foto 1 — Produto fechado</b><small>{driveConnected===false?'Conecte o Google Drive para compartilhar as fotos entre os administradores.':'Imagem principal exibida no catálogo.'}</small><label className="secondary upload-image-button">{uploadingImage?'Enviando foto...':'Escolher foto principal'}<input type="file" accept="image/*" disabled={uploadingImage} onChange={e=>uploadProductImage(e.target.files?.[0],'principal')}/></label></div></div><div className="product-image-upload"><div className="product-image-preview">{drivePreview2?<img src={drivePreview2} alt={p.name||'Foto adicional do produto'}/>:<Package size={28}/>}</div><div className="product-image-actions"><b>Foto 2 — Produto aberto</b><small>Imagem adicional para mostrar o interior ou detalhes do produto.</small><label className="secondary upload-image-button">{uploadingImage?'Enviando foto...':p.driveFileId2?'Substituir foto adicional':'Adicionar segunda foto'}<input type="file" accept="image/*" disabled={uploadingImage} onChange={e=>uploadProductImage(e.target.files?.[0],'adicional')}/></label></div></div><div className="drive-reconnect-row"><span className={`badge ${driveConnected===true?'success':driveConnected===false?'warning':'info'}`}>{driveConnected===true?'Google Drive conectado':driveConnected===false?'Google Drive desconectado ou autorização expirada':'Verificando Google Drive...'}</span><button type="button" className="secondary" onClick={connectDrive}><RefreshCw size={15}/>{driveConnected===true?'Reconectar Google Drive':'Conectar Google Drive'}</button></div></div><div className="form-grid">{field('name','Nome do produto')}{field('category','Categoria')}{field('brand','Marca') }<div className="barcode-field"><label>Código de barras<input value={p.barcode} onChange={e=>setP(x=>({...x,barcode:e.target.value}))} placeholder="EAN / GTIN"/></label><button className="secondary" onClick={onScan}><ScanBarcode size={17}/></button><button className="secondary" onClick={lookup} disabled={loading}><Search size={17}/>{loading?'Buscando':'Buscar'}</button></div>{field('cost','Preço de custo','number')}{field('price','Preço de venda','number')}{field('stock','Estoque inicial','number')}{field('minStock','Estoque mínimo','number')}{field('expiry','Validade','date')}</div><div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" onClick={()=>{if(!p.name.trim()){notify('Informe o nome do produto.');return}onSave(p)}}>Salvar produto</button></div></Modal>
+ return <><Modal title={product?'Editar produto':'Cadastrar produto'} onClose={onClose} wide><div className="product-image-gallery-form"><div className="product-image-upload"><div className="product-image-preview">{(drivePreview||p.image)?<img src={drivePreview||p.image} alt={p.name||'Foto principal do produto'}/>:<Package size={28}/>}</div><div className="product-image-actions"><b>Foto 1 — Produto fechado</b><small>{driveConnected===false?'Conecte o Google Drive para compartilhar as fotos entre os administradores.':'Imagem principal exibida no catálogo.'}</small><label className="secondary upload-image-button">{uploadingImage?'Enviando foto...':'Escolher foto principal'}<input type="file" accept="image/*" disabled={uploadingImage} onChange={e=>uploadProductImage(e.target.files?.[0],'principal')}/></label></div></div><div className="product-image-upload"><div className="product-image-preview">{drivePreview2?<img src={drivePreview2} alt={p.name||'Foto adicional do produto'}/>:<Package size={28}/>}</div><div className="product-image-actions"><b>Foto 2 — Produto aberto</b><small>Imagem adicional para mostrar o interior ou detalhes do produto.</small><label className="secondary upload-image-button">{uploadingImage?'Enviando foto...':p.driveFileId2?'Substituir foto adicional':'Adicionar segunda foto'}<input type="file" accept="image/*" disabled={uploadingImage} onChange={e=>uploadProductImage(e.target.files?.[0],'adicional')}/></label></div></div><div className="drive-reconnect-row"><span className={`badge ${driveConnected===true?'success':driveConnected===false?'warning':'info'}`}>{driveConnected===true?'Google Drive conectado':driveConnected===false?'Google Drive desconectado ou autorização expirada':'Verificando Google Drive...'}</span><button type="button" className="secondary" onClick={connectDrive}><RefreshCw size={15}/>{driveConnected===true?'Reconectar Google Drive':'Conectar Google Drive'}</button></div></div><div className="form-grid">{field('name','Nome do produto')}{field('category','Categoria')}{field('brand','Marca') }<div className="barcode-field"><label>Código de barras<input value={p.barcode} onChange={e=>setP(x=>({...x,barcode:e.target.value}))} placeholder="EAN / GTIN"/></label><button className="secondary" onClick={onScan}><ScanBarcode size={17}/></button><button className="secondary" onClick={lookup} disabled={loading}><Search size={17}/>{loading?'Buscando':'Buscar'}</button></div>{field('cost','Preço de custo','number')}{field('price','Preço de venda','number')}{field('stock','Estoque inicial','number')}{field('minStock','Estoque mínimo','number')}{field('expiry','Validade','date')}</div><div className="modal-actions">{product&&<button type="button" className="secondary danger-action" onClick={()=>setConfirmDelete(true)}><Trash2 size={16}/> Excluir produto</button>}<button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" onClick={()=>{if(!p.name.trim()){notify('Informe o nome do produto.');return}onSave(p)}}>Salvar produto</button></div></Modal>{confirmDelete&&<Modal title="Confirmar exclusão" onClose={()=>setConfirmDelete(false)}>
+   <div style={{padding:'4px 2px'}}>
+    <div style={{width:48,height:48,borderRadius:15,display:'grid',placeItems:'center',background:'rgba(220,38,38,.10)',color:'#dc2626',marginBottom:16}}><AlertTriangle size={25}/></div>
+    <h3 style={{fontSize:20,fontWeight:800,margin:'0 0 10px'}}>Excluir produto?</h3>
+    <p style={{fontSize:14,lineHeight:1.55,margin:'0 0 8px',color:'var(--muted, #716779)'}}>Você está prestes a excluir definitivamente:</p>
+    <div style={{fontWeight:800,fontSize:16,padding:'12px 14px',borderRadius:12,background:'rgba(126,58,150,.08)',marginBottom:14}}>{p.name}</div>
+    <p style={{fontSize:13,lineHeight:1.55,margin:'0 0 22px',color:'var(--muted, #716779)'}}>A exclusão só será permitida se o produto não tiver estoque, compras, vendas, lotes ou movimentações vinculadas. Esta ação não poderá ser desfeita.</p>
+    <div style={{display:'flex',justifyContent:'flex-end',gap:10,flexWrap:'wrap'}}>
+     <button type="button" className="secondary" onClick={()=>setConfirmDelete(false)}>Cancelar</button>
+     <button type="button" className="danger-action" style={{background:'#dc2626',color:'#fff',border:'1px solid #dc2626',borderRadius:10,padding:'10px 16px',fontWeight:700,display:'inline-flex',alignItems:'center',gap:8}} onClick={()=>{setConfirmDelete(false);onDelete(product!)}}><Trash2 size={16}/> Excluir produto</button>
+    </div>
+   </div>
+  </Modal>}</>
 }
 function StockForm({product,onClose,onSave}:{product:Product;onClose:()=>void;onSave:(p:Product,q:number,d:string)=>void}){
  const [qty,setQty]=useState(1);const [detail,setDetail]=useState('Reposição de mercadoria')

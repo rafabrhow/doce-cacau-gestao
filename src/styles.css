@@ -694,3 +694,75 @@ td {
 .drive-integration-actions{display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0}
 .drive-reconnect-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
 @media(max-width:760px){.catalog-options-grid{grid-template-columns:1fr}.catalog-option-card{min-height:unset}.drive-integration-panel{align-items:flex-start;flex-direction:column}.drive-integration-actions{width:100%}.drive-integration-actions button{flex:1}.drive-reconnect-row{align-items:flex-start;flex-direction:column}.drive-reconnect-row button{width:100%}}
+
+/* Registro de compras e entradas por lote */
+.purchase-add-row{display:grid;grid-template-columns:minmax(180px,1.7fr) minmax(90px,.65fr) minmax(130px,.9fr) auto;gap:10px;align-items:end;margin:18px 0 12px;padding:14px;background:#fbf5f0;border:1px solid var(--line);border-radius:11px}
+.purchase-add-row label{display:grid;gap:6px;font-size:10px;font-weight:700;color:#8c7162}
+.purchase-add-row input,.purchase-add-row select{width:100%;min-width:0;border:1px solid #e7d9cf;background:#fffdfb;border-radius:8px;padding:10px;font-size:12px;color:#503529;outline-color:#b88a70}
+.purchase-items-table{max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+.purchase-items-table table{min-width:520px}
+.purchase-total{display:flex;align-items:center;justify-content:space-between;padding:16px 4px;color:#80695d;font-size:12px}
+.purchase-total strong{font-size:21px;color:#4d3024}
+@media(max-width:680px){.purchase-add-row{grid-template-columns:1fr 1fr}.purchase-add-row label:first-child{grid-column:span 2}.purchase-add-row button{grid-column:span 2;width:100%}.purchase-total{padding:13px 2px}}
+
+/* Histórico de compras: respiro visual, linhas acionáveis e detalhes */
+.purchase-history-panel{padding:18px 0 0;overflow:hidden}
+.purchase-history-title{padding:0 20px;margin-bottom:16px}
+.purchase-history-panel .table-wrap{padding:0 0 2px}
+.purchase-history-row{cursor:pointer;transition:background .18s ease,box-shadow .18s ease}
+.purchase-history-row:hover,.purchase-history-row:focus{background:rgba(245,232,222,.72);outline:none}
+.purchase-history-row:focus-visible{box-shadow:inset 0 0 0 2px rgba(117,74,56,.42)}
+.purchase-new-product-toggle{margin:-5px 0 12px}
+.purchase-new-product-toggle .text-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 2px}
+.purchase-new-product{padding:15px;background:rgba(250,241,234,.78);border:1px solid var(--line);border-radius:12px;margin:0 0 14px}
+.purchase-new-product-heading{display:grid;gap:4px;margin-bottom:12px}
+.purchase-new-product-heading b{font-size:13px;color:var(--brown2)}
+.purchase-new-product-heading small{font-size:10px;color:var(--muted);line-height:1.5}
+.purchase-new-product-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap}
+.purchase-detail-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:14px;background:rgba(248,239,232,.78);border:1px solid var(--line);border-radius:11px;margin-bottom:14px}
+.purchase-detail-summary>div{display:grid;gap:5px;min-width:0}
+.purchase-detail-summary small{font-size:10px;color:var(--muted)}
+.purchase-detail-summary b{font-size:12px;color:var(--brown2);overflow-wrap:anywhere}
+.purchase-detail-notes{margin:0 0 14px}
+.purchase-detail-table{border:1px solid var(--line);border-radius:10px;overflow:auto}
+.purchase-detail-table table{min-width:540px}
+@media(max-width:680px){
+ .purchase-history-panel{padding-top:15px}
+ .purchase-history-title{padding:0 15px;align-items:flex-start}
+ .purchase-detail-summary{grid-template-columns:1fr 1fr;gap:10px}
+ .purchase-new-product-actions{flex-direction:column-reverse}
+ .purchase-new-product-actions button{width:100%}
+}
+
+/* Campo de código de barras no cadastro rápido de produto durante compras */
+.purchase-new-barcode-field{grid-column:span 2;display:flex;align-items:end;gap:8px}
+.purchase-new-barcode-field label{flex:1;min-width:0}
+.purchase-new-barcode-field button{min-height:39px;white-space:nowrap}
+@media(max-width:760px){.purchase-new-barcode-field{grid-column:span 1;flex-wrap:wrap}.purchase-new-barcode-field label{min-width:100%}.purchase-new-barcode-field button{width:100%}}
+
+.report-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}
+.report-tabs button{border:1px solid var(--border,#ddd);background:var(--panel,#fff);color:inherit;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer}
+.report-tabs button.active{background:var(--primary,#6b3f59);color:#fff;border-color:transparent}
+
+
+/* Resumo consolidado do desempenho das compras */
+.purchase-performance-summary{margin:18px 0 22px;}
+.purchase-performance-summary .stat-card{min-width:0;}
+@media(max-width:760px){.purchase-performance-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}
+
+
+/* Seções recolhíveis do relatório geral */
+.report-collapsible{margin:12px 0;border:1px solid var(--border, #eadfd8);border-radius:14px;background:var(--panel, #fff);overflow:hidden}
+.report-collapsible>summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 18px;cursor:pointer;user-select:none}
+.report-collapsible>summary::-webkit-details-marker{display:none}
+.report-collapsible>summary:after{content:'+';font-size:22px;font-weight:500;line-height:1;opacity:.7;margin-left:8px}
+.report-collapsible[open]>summary:after{content:'−'}
+.report-collapsible>summary>span:first-child{display:flex;flex-direction:column;gap:4px;min-width:0}
+.report-collapsible>summary b{font-size:14px;color:var(--text, #493b36)}
+.report-collapsible>summary small{font-size:12px;color:var(--muted, #8b7d76);font-weight:400}
+.report-collapsible .collapse-action{font-size:12px;color:var(--muted, #8b7d76);white-space:nowrap}
+.report-collapsible[open]>summary{border-bottom:1px solid var(--border, #eadfd8);background:var(--surface, #faf7f4)}
+.report-collapsible>.panel,.report-collapsible>.stats-grid,.report-collapsible>.grid-two{margin:14px}
+.report-collapsible>.panel{box-shadow:none}
+.report-collapsible>summary:focus-visible{outline:2px solid var(--primary, #81506b);outline-offset:-3px;border-radius:12px}
+@media(max-width:640px){.report-collapsible>summary{padding:13px 14px}.report-collapsible .collapse-action{display:none}}

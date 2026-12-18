@@ -1,0 +1,24 @@
+DOCE CACAU — PRIMEIRA ETAPA DE INTEGRAÇÃO FIFO (PEPS)
+
+Arquivos incluídos:
+- src/App.tsx
+- src/types.ts
+- server.js
+
+O que esta etapa implementa:
+- Frente de caixa: baixa por lote mais antigo e grava lotAllocations nos itens da venda.
+- Aprovação de pedidos da loja virtual: baixa por FIFO no servidor e grava as alocações.
+- Estornos: devolve quantidades aos lotes originalmente consumidos; pedidos antigos sem alocação recebem lote de devolução separado, sem atribuição retroativa.
+- Ajustes manuais de estoque e alteração de estoque no cadastro do produto: entradas criam lote de ajuste e saídas consomem FIFO.
+- Compras e criação de produto: mantêm os IDs dos lotes no cadastro do produto.
+- Custo unitário da venda passa a ser o custo médio ponderado dos lotes realmente consumidos, usado pelos relatórios de custo existentes.
+
+Proteção de integridade:
+- A entrega de uma reserva não faz nova baixa; a baixa ocorre na reserva.
+- Para evitar divergência entre estoque e lotes, a edição de quantidade de vendas existentes fica temporariamente bloqueada. É possível editar os demais dados. Para mudar quantidades, estorne e registre novamente.
+- Não atribui lotes retroativamente a vendas antigas.
+
+IMPORTANTE:
+- Não publicar ainda.
+- O build completo não pôde ser validado neste ambiente porque a instalação das dependências expirou por indisponibilidade/tempo de resposta do registro npm. A sintaxe TypeScript/JS foi verificada, e server.js passou em node --check, mas isso NÃO substitui npm run build.
+- Aplicar primeiro em ambiente local e executar npm run build. Depois testar PDV, pedido online, estorno e ajustes antes de qualquer deploy.
