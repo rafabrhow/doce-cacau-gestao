@@ -594,16 +594,19 @@ export default function App() {
     notify(`${p.name} adicionado ao carrinho.`)
   }
   const total=cart.reduce((s,i)=>s+i.quantity*i.unitPrice,0)
-  async function finishOrder(status:'Reservado'|'Entregue',payment:'Pago'|'A pagar'|'Parcial',customer:string,phone:string,paid:number,method:PaymentRecord['method'],pickup:string,notes:string,discount:number){
+  async function finishOrder(status:'Reservado'|'Entregue',payment:'Pago'|'A pagar'|'Parcial',customer:string,phone:string,initialPayments:PaymentRecord[],pickup:string,notes:string,discount:number){
     if(!cart.length)return
     const subtotal=cart.reduce((sum,item)=>sum+item.quantity*item.unitPrice,0)
     const appliedDiscount=Math.min(subtotal,Math.max(0,Number(discount)||0))
     const finalTotal=Math.max(0,subtotal-appliedDiscount)
-    const safePaid=Math.min(finalTotal,Math.max(0,paid))
-    const initialPayments:PaymentRecord[]=safePaid>0?[{id:uid(),amount:safePaid,method,date:dateNow(),user:user.name,userId:auth?.currentUser?.uid}]:[]
-    const recordedPaid=initialPayments.reduce((sum,p)=>sum+p.amount,0)
+    const normalizedPayments=initialPayments.filter(p=>Number.isFinite(p.amount)&&p.amount>0).map(p=>({...p,id:uid(),date:dateNow(),user:user.name,userId:auth?.currentUser?.uid}))
+    const recordedPaid=normalizedPayments.reduce((sum,p)=>sum+p.amount,0)
+    if(recordedPaid>finalTotal+0.001){notify('A soma dos pagamentos não pode ser maior que o total da venda.');return}
+    if(payment==='Pago'&&recordedPaid<finalTotal-0.001){notify('Os pagamentos informados não completam o total da venda.');return}
+    if(payment==='Parcial'&&(recordedPaid<=0||recordedPaid>=finalTotal-0.001)){notify('Para pagamento parcial, informe um valor maior que zero e menor que o total.');return}
+    const paymentsToSave=normalizedPayments
     const effectivePayment:Order['paymentStatus']=recordedPaid>=finalTotal-0.001?'Pago':recordedPaid>0?'Parcial':'A pagar'
-    const order:Order={id:uid(),customer,phone,items:cart,subtotal,discount:appliedDiscount,total:finalTotal, paymentStatus:effectivePayment,deliveryStatus:status,paid:recordedPaid,payments:initialPayments,seller:user.name,createdAt:dateNow(),pickupDate:pickup,notes}
+    const order:Order={id:uid(),customer,phone,items:cart,subtotal,discount:appliedDiscount,total:finalTotal, paymentStatus:effectivePayment,deliveryStatus:status,paid:recordedPaid,payments:paymentsToSave,seller:user.name,createdAt:dateNow(),pickupDate:pickup,notes}
     try {
       if(db && auth?.currentUser){
         await runTransaction(db,async tx=>{
@@ -811,10 +814,12 @@ export default function App() {
       setCancelTarget(null);notify('Venda estornada. Estoque devolvido e histórico preservado. Os pagamentos registrados foram mantidos para conferência.')
     }catch(e){notify('Não foi possível estornar: '+(e as Error).message)}
   }
-  async function registerPayment(o:Order,amount:number,method:PaymentRecord['method']){
+  async function registerPayment(o:Order,paymentInputs:{amount:number;method:PaymentRecord['method']}[],changeInfo?:{cashTendered:number;changeAmount:number;changeMethod:'Dinheiro'|'Pix'}){
     if(o.isCanceled){notify('Não é possível receber pagamento de uma venda estornada.');return}
-    if(!Number.isFinite(amount)||amount<=0){notify('Informe um valor de pagamento válido.');return}
-    const payment:PaymentRecord={id:uid(),amount,method,date:dateNow(),user:user.name,userId:auth?.currentUser?.uid}
+    const validPayments=paymentInputs.filter(p=>Number.isFinite(p.amount)&&p.amount>0)
+    const amount=validPayments.reduce((sum,p)=>sum+p.amount,0)
+    if(!validPayments.length||validPayments.length>2){notify('Informe uma ou duas formas de pagamento válidas.');return}
+    const payments:PaymentRecord[]=validPayments.map(p=>({id:uid(),amount:p.amount,method:p.method,date:dateNow(),user:user.name,userId:auth?.currentUser?.uid}))
     try{
       if(db && auth?.currentUser){
         await runTransaction(db,async tx=>{
@@ -822,21 +827,26 @@ export default function App() {
           const snap=await tx.get(ref)
           if(!snap.exists()) throw new Error('Pedido não encontrado.')
           const current=snap.data() as Order
+          if(current.isCanceled)throw new Error('Esta venda foi estornada.')
           const currentPaid=sumOrderPayments(current)
           const remaining=Math.max(0,Number(current.total)-currentPaid)
-          if(amount>remaining+0.001) throw new Error('O valor informado é maior que o saldo pendente.')
+          if(amount>remaining+0.001) throw new Error('A soma dos pagamentos é maior que o saldo pendente.')
           const nextPaid=Math.min(Number(current.total),currentPaid+amount)
-          const payments=[...(current.payments||[]),payment]
-          tx.update(ref,{paid:nextPaid,paymentStatus:nextPaid>=Number(current.total)-0.001?'Pago':'Parcial',payments,updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
+          const allPayments=[...(current.payments||[]),...payments]
+          const changes=[...(((current as any).changeRecords||[]) as any[])]
+          if(changeInfo&&changeInfo.changeAmount>0)changes.push({...changeInfo,date:dateNow(),user:user.name})
+          tx.update(ref,{paid:nextPaid,paymentStatus:nextPaid>=Number(current.total)-0.001?'Pago':'Parcial',payments:allPayments,...(changeInfo?{changeRecords:changes}:{}),updatedAt:serverTimestamp(),updatedBy:auth!.currentUser!.uid,updatedByName:user.name})
         })
       }else{
         const current=data.orders.find(x=>x.id===o.id)
         if(!current) throw new Error('Pedido não encontrado.')
         const currentPaid=sumOrderPayments(current)
         const remaining=Math.max(0,current.total-currentPaid)
-        if(amount>remaining+0.001) throw new Error('O valor informado é maior que o saldo pendente.')
+        if(amount>remaining+0.001) throw new Error('A soma dos pagamentos é maior que o saldo pendente.')
         const nextPaid=Math.min(current.total,currentPaid+amount)
-        const updated={...current,paid:nextPaid,paymentStatus:(nextPaid>=current.total-0.001?'Pago':'Parcial') as Order['paymentStatus'],payments:[...(current.payments||[]),payment]}
+        const changes=[...((((current as any).changeRecords||[]) as any[]))]
+        if(changeInfo&&changeInfo.changeAmount>0)changes.push({...changeInfo,date:dateNow(),user:user.name})
+        const updated={...current,paid:nextPaid,paymentStatus:(nextPaid>=current.total-0.001?'Pago':'Parcial') as Order['paymentStatus'],payments:[...(current.payments||[]),...payments],...(changeInfo?{changeRecords:changes}:{})}
         await persist({...data,orders:data.orders.map(x=>x.id===o.id?updated:x)})
       }
       setPaymentOrder(null)
@@ -1516,13 +1526,28 @@ function OrderEditForm({order,products,onClose,onSave}:{order:Order;products:Pro
  function updateItem(id:string,patch:Partial<OrderItem>){setItems(old=>old.map(i=>i.productId===id?{...i,...patch}:i))}
  return <Modal title="Editar venda" onClose={onClose} wide><div className="form-grid"><label className="span-2">Cliente<input value={customer} onChange={e=>setCustomer(e.target.value)}/></label><label className="span-2">Telefone<input value={phone} onChange={e=>setPhone(e.target.value)}/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)}/></label><label>Retirada prevista<input type="date" value={pickupDate} onChange={e=>setPickupDate(e.target.value)}/></label><label>Desconto (R$)<CurrencyInput value={discount} onChange={setDiscount}/></label></div><h3>Produtos da venda</h3><div className="order-edit-items">{items.map(item=><div className="order-edit-item" key={item.productId}><div><b>{item.name}</b><small>{money(item.unitPrice)} cada · estoque atual: {products.find(p=>p.id===item.productId)?.stock??'produto indisponível'}</small></div><label>Qtd.<input type="number" min="0" step="1" value={item.quantity} onChange={e=>updateItem(item.productId,{quantity:Math.max(0,Math.floor(Number(e.target.value)||0))})}/></label><strong>{money(item.quantity*item.unitPrice)}</strong></div>)}</div><p className="muted">Quantidade zero remove o produto da venda. Para adicionar outro produto, use o botão abaixo.</p><select className="order-add-product" defaultValue="" onChange={e=>{const p=products.find(x=>x.id===e.target.value);if(p){const found=items.find(i=>i.productId===p.id);setItems(found?items.map(i=>i.productId===p.id?{...i,quantity:i.quantity+1}:i):[...items,{productId:p.id,name:p.name,barcode:p.barcode,quantity:1,unitPrice:p.price}])}e.currentTarget.value=''}}><option value="" disabled>Adicionar produto...</option>{products.filter(p=>p.stock>0).map(p=><option key={p.id} value={p.id}>{p.name} — {money(p.price)} ({p.stock} disponíveis)</option>)}</select><div className="order-total"><span>Subtotal</span><strong>{money(subtotal)}</strong></div><div className="order-total"><span>Desconto</span><strong>− {money(Math.min(subtotal,discount))}</strong></div><div className="order-total"><span>Total atualizado</span><strong>{money(total)}</strong></div><div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={!items.some(i=>i.quantity>0)} onClick={()=>onSave({customer,phone,notes,pickupDate,discount,items:items.filter(i=>i.quantity>0)})}>Salvar alterações</button></div></Modal>
 }
-function OrderDetails({order,onClose}:{order:Order;onClose:()=>void}){return <Modal title="Detalhes do pedido" onClose={onClose} wide><div className="order-detail-grid"><div><small>Cliente</small><b>{order.customer||'Não informado'}</b></div><div><small>Vendedor</small><b>{order.seller}</b></div><div><small>Data</small><b>{new Date(order.createdAt).toLocaleString('pt-BR')}</b></div><div><small>Telefone</small><b>{order.phone||'—'}</b></div></div><h3>Itens</h3>{order.items.map((i,n)=><div className="order-edit-item" key={`${i.productId}-${n}`}><span>{i.name} × {i.quantity}</span><strong>{money(i.quantity*i.unitPrice)}</strong></div>)}<div className="order-total"><span>Subtotal</span><strong>{money(order.subtotal??order.items.reduce((s,i)=>s+i.quantity*i.unitPrice,0))}</strong></div><div className="order-total"><span>Desconto</span><strong>− {money(order.discount||0)}</strong></div><div className="order-total"><span>Total</span><strong>{money(order.total)}</strong></div><h3>Pagamentos</h3>{(order.payments||[]).length?(order.payments||[]).map(p=><div className="order-edit-item" key={p.id}><span>{p.method} · {p.user} · {new Date(p.date).toLocaleString('pt-BR')}</span><strong>{money(p.amount)}</strong></div>):<p className="muted">Nenhum pagamento registrado.</p>}{order.isCanceled&&<div className="notice"><div><b>Venda estornada</b><p>{order.cancelReason} · {order.canceledByName} · {order.canceledAt?new Date(order.canceledAt).toLocaleString('pt-BR'):''}</p></div></div>}</Modal>}
+function OrderDetails({order,onClose}:{order:Order;onClose:()=>void}){return <Modal title="Detalhes do pedido" onClose={onClose} wide><div className="order-detail-grid"><div><small>Cliente</small><b>{order.customer||'Não informado'}</b></div><div><small>Vendedor</small><b>{order.seller}</b></div><div><small>Data</small><b>{new Date(order.createdAt).toLocaleString('pt-BR')}</b></div><div><small>Telefone</small><b>{order.phone||'—'}</b></div></div><h3>Itens</h3>{order.items.map((i,n)=><div className="order-edit-item" key={`${i.productId}-${n}`}><span>{i.name} × {i.quantity}</span><strong>{money(i.quantity*i.unitPrice)}</strong></div>)}<div className="order-total"><span>Subtotal</span><strong>{money(order.subtotal??order.items.reduce((s,i)=>s+i.quantity*i.unitPrice,0))}</strong></div><div className="order-total"><span>Desconto</span><strong>− {money(order.discount||0)}</strong></div><div className="order-total"><span>Total</span><strong>{money(order.total)}</strong></div><h3>Pagamentos</h3>{(order.payments||[]).length?(order.payments||[]).map(p=><div className="order-edit-item" key={p.id}><span>{p.method} · {p.user} · {new Date(p.date).toLocaleString('pt-BR')}{p.cashTendered!==undefined&&p.cashTendered>p.amount&&<small>Recebido em dinheiro: {money(p.cashTendered)} · Troco: {money(p.changeAmount||0)}{p.changeAmount?` devolvido em ${p.changeMethod||'Dinheiro'}`:''}</small>}</span><strong>{money(p.amount)}</strong></div>):<p className="muted">Nenhum pagamento registrado.</p>}{order.isCanceled&&<div className="notice"><div><b>Venda estornada</b><p>{order.cancelReason} · {order.canceledByName} · {order.canceledAt?new Date(order.canceledAt).toLocaleString('pt-BR'):''}</p></div></div>}</Modal>}
 function CancelOrderDialog({order,onClose,onConfirm}:{order:Order;onClose:()=>void;onConfirm:(reason:string)=>void}){const [reason,setReason]=useState('');return <Modal title="Confirmar estorno da venda" onClose={onClose}><div className="notice"><div><b>Atenção: esta operação não pode ser desfeita automaticamente.</b><p>Os {order.items.reduce((s,i)=>s+i.quantity,0)} itens serão devolvidos ao estoque. Os pagamentos existentes serão preservados para conferência financeira.</p></div></div><label className="confirm-reason">Motivo do estorno<textarea value={reason} onChange={e=>setReason(e.target.value)} placeholder="Informe o motivo..."/></label><div className="modal-actions"><button className="secondary" onClick={onClose}>Voltar</button><button className="primary" disabled={!reason.trim()} onClick={()=>onConfirm(reason)}>Confirmar estorno</button></div></Modal>}
 
-function PaymentForm({order,onClose,onSave}:{order:Order;onClose:()=>void;onSave:(o:Order,amount:number,method:PaymentRecord['method'])=>void}){
+function PaymentForm({order,onClose,onSave}:{order:Order;onClose:()=>void;onSave:(o:Order,payments:{amount:number;method:PaymentRecord['method']}[],changeInfo?:{cashTendered:number;changeAmount:number;changeMethod:'Dinheiro'|'Pix'})=>void}){
  const remaining=Math.max(0,order.total-sumOrderPayments(order))
- const [amount,setAmount]=useState(remaining)
- const [method,setMethod]=useState<PaymentRecord['method']>('Pix')
+ const [split,setSplit]=useState(false)
+ const [amount1,setAmount1]=useState(remaining)
+ const [method1,setMethod1]=useState<PaymentRecord['method']>('Pix')
+ const [method2,setMethod2]=useState<PaymentRecord['method']>('Dinheiro')
+ const [amount2,setAmount2]=useState(0)
+ const [cashTendered,setCashTendered]=useState(0)
+ const [changeMethod,setChangeMethod]=useState<'Dinheiro'|'Pix'>('Dinheiro')
+ const cashAmount=(method1==='Dinheiro'?amount1:0)+(split&&method2==='Dinheiro'?amount2:0)
+ const totalEntered=amount1+(split?amount2:0)
+ const changeAmount=Math.max(0,cashTendered-cashAmount)
+ const valid=amount1>0&&(!split||amount2>0)&&totalEntered<=remaining+0.001&&
+   (cashAmount===0||(cashTendered>=cashAmount-0.001))&&
+   (cashTendered===0||cashAmount>0)
+ const submit=()=>{
+   const payments=[{amount:amount1,method:method1},...(split?[{amount:amount2,method:method2}]:[])]
+   onSave(order,payments,cashTendered>0?{cashTendered,changeAmount,changeMethod}:undefined)
+ }
  return <Modal title={`Registrar pagamento · ${order.customer||'Cliente'}`} onClose={onClose}>
   <div className="payment-summary">
    <div><span>Total do pedido</span><b>{money(order.total)}</b></div>
@@ -1530,8 +1555,14 @@ function PaymentForm({order,onClose,onSave}:{order:Order;onClose:()=>void;onSave
    <div className="payment-balance"><span>Saldo pendente</span><strong>{money(remaining)}</strong></div>
   </div>
   {(order.payments||[]).length>0&&<div className="payment-history"><b>Recebimentos anteriores</b>{(order.payments||[]).map(p=><div key={p.id}><span>{p.method} · {p.user}<small>{new Date(p.date).toLocaleString('pt-BR')}</small></span><strong>{money(p.amount)}</strong></div>)}</div>}
-  <div className="form-grid"><label className="span-2">Valor recebido agora<CurrencyInput value={amount} max={remaining} onChange={setAmount}/></label><label className="span-2">Forma de pagamento<select value={method} onChange={e=>setMethod(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label></div>
-  <div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={amount<=0||amount>remaining+0.001} onClick={()=>onSave(order,amount,method)}>Confirmar recebimento</button></div>
+  <div className="form-grid">
+   <label className="span-2">Primeira forma<select value={method1} onChange={e=>setMethod1(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label>
+   <label className="span-2">Valor nesta forma<CurrencyInput value={amount1} max={remaining} onChange={v=>{setAmount1(v);if(split)setAmount2(Math.max(0,remaining-v))}}/></label>
+   <label className="span-2" style={{display:'flex',alignItems:'center',gap:10}}><input type="checkbox" checked={split} onChange={e=>{setSplit(e.target.checked);setAmount2(e.target.checked?Math.max(0,remaining-amount1):0)}}/> Dividir em duas formas de pagamento</label>
+   {split&&<><label className="span-2">Segunda forma<select value={method2} onChange={e=>setMethod2(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label><label className="span-2">Valor na segunda forma<CurrencyInput value={amount2} max={remaining} onChange={setAmount2}/></label></>}
+   {cashAmount>0&&<><label className="span-2">Valor recebido em dinheiro<CurrencyInput value={cashTendered} onChange={setCashTendered}/></label><div className="span-2 payment-balance"><span>Troco</span><strong>{money(changeAmount)}</strong></div>{changeAmount>0&&<label className="span-2">Devolver troco em<select value={changeMethod} onChange={e=>setChangeMethod(e.target.value as 'Dinheiro'|'Pix')}><option value="Dinheiro">Dinheiro</option><option value="Pix">PIX</option></select></label>}</>}
+  </div>
+  <div className="modal-actions"><button className="secondary" onClick={onClose}>Cancelar</button><button className="primary" disabled={!valid} onClick={submit}>Confirmar recebimento</button></div>
  </Modal>
 }
 function PurchaseForm({products,onClose,onSave,onCreateProduct,onScanBarcode,scannedBarcode}:{products:Product[];onClose:()=>void;onSave:(p:{date:string;supplier:string;invoice:string;notes:string;items:{productId:string;quantity:number;unitCost:number;salePrice:number}[]})=>void;onCreateProduct:(p:{name:string;category:string;brand:string;barcode:string;price:number;unitCost:number;cacauShowCode?:string})=>Promise<Product>;onScanBarcode:()=>void;scannedBarcode:string}){
@@ -1632,29 +1663,39 @@ function buildPosPixPayload(key:string,holder:string,city:string,amount:number,t
  const body=pixTlv('00','01')+pixTlv('01','12')+pixTlv('26',merchant)+pixTlv('52','0000')+pixTlv('53','986')+pixTlv('54',amount.toFixed(2))+pixTlv('58','BR')+pixTlv('59',cleanPixText(holder,25)||'DOCE CACAU')+pixTlv('60',cleanPixText(city,15)||'SAO LUIS')+pixTlv('62',additional)+'6304'
  return body+pixCrc16(body)
 }
-function OrderForm({total,pixSettings,onClose,onSave}:{total:number;pixSettings:LojaVirtualSettings;onClose:()=>void;onSave:(s:'Reservado'|'Entregue',p:'Pago'|'A pagar'|'Parcial',c:string,ph:string,paid:number,method:PaymentRecord['method'],pick:string,n:string,discount:number)=>void}){
- const [customer,setCustomer]=useState('');const [phone,setPhone]=useState('');const [status,setStatus]=useState<'Reservado'|'Entregue'>('Entregue');const [payment,setPayment]=useState<'Pago'|'A pagar'|'Parcial'>('Pago');const [discount,setDiscount]=useState(0);const finalTotal=Math.max(0,total-Math.min(total,Math.max(0,discount)));const [paid,setPaid]=useState(total);const [method,setMethod]=useState<PaymentRecord['method']>('Pix');const [pickup,setPickup]=useState('');const [notes,setNotes]=useState('')
- const [pixQr,setPixQr]=useState('');const [pixPayloadValue,setPixPayloadValue]=useState('');const [pixError,setPixError]=useState('');const [copied,setCopied]=useState(false)
- const pixAmount=payment==='Pago'?finalTotal:payment==='Parcial'?Math.min(finalTotal,Math.max(0,paid)):0
- const pixEnabled=payment!=='A pagar'&&method==='Pix'&&pixAmount>0
- useEffect(()=>{if(payment==='Pago')setPaid(finalTotal);else if(paid>finalTotal)setPaid(finalTotal)},[finalTotal,payment])
- useEffect(()=>{
-   let active=true
-   setPixQr('');setPixPayloadValue('');setPixError('');setCopied(false)
-   if(!pixEnabled)return
-   if(!pixSettings.pixKey?.trim()||!pixSettings.pixHolder?.trim()||!pixSettings.pixCity?.trim()){
-     setPixError('Configure a chave Pix, o titular e a cidade em Loja virtual > Dados para recebimento via Pix.')
-     return
-   }
-   const payload=buildPosPixPayload(pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity,pixAmount,`DC${Date.now().toString(36).toUpperCase()}`)
-   setPixPayloadValue(payload)
-   QRCode.toDataURL(payload,{width:260,margin:2,errorCorrectionLevel:'M',color:{dark:'#43291f',light:'#FFFFFF'}})
-     .then(url=>{if(active)setPixQr(url)})
-     .catch(error=>{if(active)setPixError(error instanceof Error?error.message:'Não foi possível gerar o QR Code Pix.')})
-   return()=>{active=false}
- },[pixEnabled,pixAmount,pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity])
- return <Modal title="Finalizar pedido" onClose={onClose}><div className="form-grid"><label className="span-2">Nome do cliente<input value={customer} onChange={e=>setCustomer(e.target.value)} placeholder="Opcional"/></label><label className="span-2">Telefone<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(00) 00000-0000"/></label><label className="span-2">Desconto (R$)<CurrencyInput value={discount} max={total} onChange={setDiscount}/></label><label>Status da entrega<select value={status} onChange={e=>setStatus(e.target.value as 'Reservado'|'Entregue')}><option>Entregue</option><option>Reservado</option></select></label><label>Pagamento<select value={payment} onChange={e=>{const v=e.target.value as typeof payment;setPayment(v);setPaid(v==='Pago'?finalTotal:0)}}><option>Pago</option><option>A pagar</option><option>Parcial</option></select></label>{payment!=='A pagar'&&<><label className="span-2">Forma de pagamento<select value={method} onChange={e=>setMethod(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label>{payment==='Parcial'&&<label className="span-2">Valor já pago<CurrencyInput value={paid} max={finalTotal} onChange={setPaid}/></label>}</>}<label>Retirada prevista<input type="date" value={pickup} onChange={e=>setPickup(e.target.value)}/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)}/></label></div>
- <div className="order-total"><span>Subtotal</span><strong>{money(total)}</strong></div>{discount>0&&<div className="order-total"><span>Desconto</span><strong>− {money(Math.min(total,discount))}</strong></div>}<div className="order-total"><span>Total com desconto</span><strong>{money(finalTotal)}</strong></div>
- {pixEnabled&&<section style={{marginTop:18,padding:16,border:'1px solid #e8d9cb',borderRadius:14,background:'#fffaf5',textAlign:'center'}}><h3 style={{margin:'0 0 6px',color:'#43291f'}}>Pagamento via Pix</h3><p style={{margin:'0 0 12px',fontSize:13,color:'#806f62'}}>Peça ao cliente para apontar a câmera do celular para o QR Code.</p>{pixQr?<img src={pixQr} alt="QR Code Pix da venda" style={{display:'block',width:220,height:220,objectFit:'contain',margin:'0 auto 10px',background:'#fff',padding:8,borderRadius:8}}/>:pixError?<p role="alert" style={{color:'#a33',fontSize:12}}>{pixError}</p>:<p style={{fontSize:12,color:'#806f62'}}>Gerando QR Code...</p>}<strong style={{display:'block',fontSize:22,color:'#43291f',marginBottom:10}}>{money(pixAmount)}</strong><button type="button" className="secondary" disabled={!pixPayloadValue} onClick={()=>{void navigator.clipboard.writeText(pixPayloadValue).then(()=>setCopied(true)).catch(()=>setPixError('Não foi possível copiar o Pix neste dispositivo.'))}}>{copied?'Pix Copia e Cola copiado':'Copiar Pix Copia e Cola'}</button><p style={{margin:'10px 0 0',fontSize:11,color:'#806f62'}}>A venda só será registrada quando você confirmar abaixo. Confira o recebimento no aplicativo do banco.</p></section>}
- <div className="modal-actions"><button className="secondary" onClick={onClose}>Voltar</button><button className="primary" disabled={(payment==='Parcial'&&(paid<=0||paid>=finalTotal))||(pixEnabled&&(!pixQr||!!pixError))} onClick={()=>onSave(status,payment,customer,phone,payment==='Pago'?finalTotal:payment==='Parcial'?Math.min(finalTotal,Math.max(0,paid)):0,method,pickup,notes,Math.min(total,Math.max(0,discount)))}>{pixEnabled?'Confirmar recebimento e venda':'Confirmar pedido'}</button></div></Modal>
+function OrderForm({total,pixSettings,onClose,onSave}:{total:number;pixSettings:LojaVirtualSettings;onClose:()=>void;onSave:(s:'Reservado'|'Entregue',p:'Pago'|'A pagar'|'Parcial',c:string,ph:string,payments:PaymentRecord[],pick:string,n:string,discount:number)=>void}){
+ const [customer,setCustomer]=useState(''),[phone,setPhone]=useState(''),[status,setStatus]=useState<'Reservado'|'Entregue'>('Entregue'),[payment,setPayment]=useState<'Pago'|'A pagar'|'Parcial'>('Pago'),[discount,setDiscount]=useState(0)
+ const finalTotal=Math.max(0,total-Math.min(total,Math.max(0,discount)))
+ const [method,setMethod]=useState<PaymentRecord['method']>('Pix'),[amount1,setAmount1]=useState(total),[split,setSplit]=useState(false),[method2,setMethod2]=useState<PaymentRecord['method']>('Dinheiro'),[amount2,setAmount2]=useState(0)
+ const [cashTendered,setCashTendered]=useState(0),[changeMethod,setChangeMethod]=useState<'Dinheiro'|'Pix'>('Dinheiro'),[pickup,setPickup]=useState(''),[notes,setNotes]=useState('')
+ const [pixQr,setPixQr]=useState(''),[pixPayloadValue,setPixPayloadValue]=useState(''),[pixError,setPixError]=useState(''),[copied,setCopied]=useState(false)
+ const effective2=payment==='A pagar'?0:split?Math.max(0,Math.min(finalTotal,amount2)):0
+ const effective1=payment==='A pagar'?0:payment==='Pago'?Math.max(0,finalTotal-effective2):Math.max(0,Math.min(finalTotal-effective2,amount1))
+ const paidTotal=effective1+effective2
+ const cashApplied=(method==='Dinheiro'?effective1:0)+(split&&method2==='Dinheiro'?effective2:0)
+ const changeAmount=Math.max(0,cashTendered-cashApplied)
+ const pixAmount=(method==='Pix'?effective1:0)+(split&&method2==='Pix'?effective2:0)
+ const pixEnabled=pixAmount>0
+ useEffect(()=>{if(payment==='Pago'){setAmount1(finalTotal);setAmount2(0)}else if(payment==='A pagar'){setAmount1(0);setAmount2(0)}else{setAmount1(Math.min(amount1,finalTotal));setAmount2(0)}},[finalTotal,payment])
+ useEffect(()=>{setCashTendered(cashApplied)},[cashApplied])
+ useEffect(()=>{let active=true;setPixQr('');setPixPayloadValue('');setPixError('');setCopied(false);if(!pixEnabled)return
+ if(!pixSettings.pixKey?.trim()||!pixSettings.pixHolder?.trim()||!pixSettings.pixCity?.trim()){setPixError('Configure a chave Pix, o titular e a cidade em Loja virtual > Dados para recebimento via Pix.');return}
+ const payload=buildPosPixPayload(pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity,pixAmount,`DC${Date.now().toString(36).toUpperCase()}`);setPixPayloadValue(payload)
+ QRCode.toDataURL(payload,{width:260,margin:2,errorCorrectionLevel:'M',color:{dark:'#43291f',light:'#FFFFFF'}}).then(url=>{if(active)setPixQr(url)}).catch(error=>{if(active)setPixError(error instanceof Error?error.message:'Não foi possível gerar o QR Code Pix.')});return()=>{active=false}},[pixEnabled,pixAmount,pixSettings.pixKey,pixSettings.pixHolder,pixSettings.pixCity])
+ const payments:PaymentRecord[]=[]
+ if(effective1>0)payments.push({id:'',amount:effective1,method,date:'',user:'',...(method==='Dinheiro'?{cashTendered,changeAmount,changeMethod}:{})})
+ if(effective2>0)payments.push({id:'',amount:effective2,method:method2,date:'',user:'',...(method2==='Dinheiro'?{cashTendered,changeAmount,changeMethod}:{})})
+ const valid=payment==='A pagar'||(paidTotal>0&&paidTotal<=finalTotal+0.001&&(payment!=='Pago'||paidTotal>=finalTotal-0.001))
+ return <Modal title="Finalizar pedido" onClose={onClose}><div className="form-grid">
+ <label className="span-2">Nome do cliente<input value={customer} onChange={e=>setCustomer(e.target.value)} placeholder="Opcional"/></label><label className="span-2">Telefone<input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(00) 00000-0000"/></label><label className="span-2">Desconto (R$)<CurrencyInput value={discount} max={total} onChange={setDiscount}/></label>
+ <label>Status da entrega<select value={status} onChange={e=>setStatus(e.target.value as 'Reservado'|'Entregue')}><option>Entregue</option><option>Reservado</option></select></label><label>Pagamento<select value={payment} onChange={e=>setPayment(e.target.value as typeof payment)}><option>Pago</option><option>A pagar</option><option>Parcial</option></select></label>
+ {payment!=='A pagar'&&<><label>Primeira forma<select value={method} onChange={e=>setMethod(e.target.value as PaymentRecord['method'])}><option>Pix</option><option>Dinheiro</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label>{payment==='Parcial'&&<label>Valor na primeira forma<CurrencyInput value={amount1} max={finalTotal} onChange={setAmount1}/></label>}
+ <label className="span-2"><span style={{display:'flex',alignItems:'center',gap:8}}><input type="checkbox" checked={split} onChange={e=>setSplit(e.target.checked)}/> Dividir em duas formas de pagamento</span></label>
+ {split&&<><label>Segunda forma<select value={method2} onChange={e=>setMethod2(e.target.value as PaymentRecord['method'])}><option>Dinheiro</option><option>Pix</option><option>Cartão de crédito</option><option>Cartão de débito</option><option>Transferência</option><option>Outro</option></select></label><label>Valor na segunda forma<CurrencyInput value={amount2} max={finalTotal} onChange={setAmount2}/></label>{payment==='Pago'&&<small className="span-2">A primeira forma completa automaticamente o total.</small>}</>}
+ {cashApplied>0&&<><label className="span-2">Valor recebido em dinheiro<CurrencyInput value={cashTendered} onChange={setCashTendered}/></label><div className="span-2 order-total"><span>Troco</span><strong>{money(changeAmount)}</strong></div>{changeAmount>0&&<label className="span-2">Devolver troco em<select value={changeMethod} onChange={e=>setChangeMethod(e.target.value as 'Dinheiro'|'Pix')}><option>Dinheiro</option><option>Pix</option></select></label>}</>}
+ </>}
+ <label>Retirada prevista<input type="date" value={pickup} onChange={e=>setPickup(e.target.value)}/></label><label className="span-2">Observações<input value={notes} onChange={e=>setNotes(e.target.value)}/></label></div>
+ <div className="order-total"><span>Subtotal</span><strong>{money(total)}</strong></div>{discount>0&&<div className="order-total"><span>Desconto</span><strong>− {money(Math.min(total,discount))}</strong></div>}<div className="order-total"><span>Total com desconto</span><strong>{money(finalTotal)}</strong></div>{payment!=='A pagar'&&<><div className="order-total"><span>Total recebido</span><strong>{money(paidTotal)}</strong></div>{paidTotal<finalTotal-0.001&&<div className="order-total"><span>Saldo pendente</span><strong>{money(finalTotal-paidTotal)}</strong></div>}</>}
+ {pixEnabled&&<section style={{marginTop:18,padding:16,border:'1px solid #e8d9cb',borderRadius:14,background:'#fffaf5',textAlign:'center'}}><h3 style={{margin:'0 0 6px',color:'#43291f'}}>Pagamento via Pix</h3><p style={{margin:'0 0 12px',fontSize:13,color:'#806f62'}}>QR Code para {money(pixAmount)}.</p>{pixQr?<img src={pixQr} alt="QR Code Pix da venda" style={{display:'block',width:220,height:220,objectFit:'contain',margin:'0 auto 10px',background:'#fff',padding:8,borderRadius:8}}/>:pixError?<p role="alert" style={{color:'#a33',fontSize:12}}>{pixError}</p>:<p style={{fontSize:12,color:'#806f62'}}>Gerando QR Code...</p>}<strong style={{display:'block',fontSize:22,color:'#43291f',marginBottom:10}}>{money(pixAmount)}</strong><button type="button" className="secondary" disabled={!pixPayloadValue} onClick={()=>{void navigator.clipboard.writeText(pixPayloadValue).then(()=>setCopied(true)).catch(()=>setPixError('Não foi possível copiar o Pix neste dispositivo.'))}}>{copied?'Pix Copia e Cola copiado':'Copiar Pix Copia e Cola'}</button><p style={{margin:'10px 0 0',fontSize:11,color:'#806f62'}}>Confira o recebimento no aplicativo do banco antes de confirmar.</p></section>}
+ <div className="modal-actions"><button className="secondary" onClick={onClose}>Voltar</button><button className="primary" disabled={!valid||(cashApplied>0&&cashTendered<cashApplied-0.001)||(pixEnabled&&(!pixQr||!!pixError))} onClick={()=>onSave(status,payment,customer,phone,payments,pickup,notes,Math.min(total,Math.max(0,discount)))}>{pixEnabled?'Confirmar recebimento e venda':'Confirmar pedido'}</button></div></Modal>
 }

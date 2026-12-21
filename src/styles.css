@@ -766,3 +766,27 @@ td {
 .report-collapsible>.panel{box-shadow:none}
 .report-collapsible>summary:focus-visible{outline:2px solid var(--primary, #81506b);outline-offset:-3px;border-radius:12px}
 @media(max-width:640px){.report-collapsible>summary{padding:13px 14px}.report-collapsible .collapse-action{display:none}}
+
+
+/* Correção do checkbox de pagamento dividido no PDV */
+.form-grid input[type="checkbox"] {
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  min-height: 16px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 16px;
+  accent-color: #8b5e46;
+  cursor: pointer;
+}
+.form-grid label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.form-grid label:has(input[type="checkbox"]) > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
