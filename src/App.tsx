@@ -116,6 +116,7 @@ export default function App() {
   const [selectedPurchase,setSelectedPurchase] = useState<StockPurchase|null>(null)
   const [purchases,setPurchases] = useState<StockPurchase[]>([])
   const [reportView,setReportView] = useState<'general'|'purchases'>('general')
+  const [productSalesFilter,setProductSalesFilter] = useState('')
   const [stockBatches,setStockBatches] = useState<StockBatch[]>([])
   const [scannerOpen,setScannerOpen] = useState(false)
   const [scannedBarcode,setScannedBarcode] = useState('')
@@ -1411,6 +1412,39 @@ export default function App() {
             </tbody></table></div>:<Empty text="Nenhuma venda de produto neste período."/>}
             {(profitReport.estimatedQuantity>0||profitReport.missingQuantity>0)&&<p className="muted-note">Vendas antigas sem custo histórico usam o custo atual do cadastro como estimativa. Itens sem custo disponível não entram no cálculo do lucro total.</p>}
           </div></details>
+          <div className="panel product-sales-filter-panel">
+            <div className="panel-title"><div><h2>Vendas por produto</h2><p>Selecione um produto para localizar todas as vendas que incluem esse item no período escolhido.</p></div></div>
+            <div className="report-date-fields product-sales-filter-fields">
+              <label>Produto
+                <select value={productSalesFilter} onChange={e=>setProductSalesFilter(e.target.value)}>
+                  <option value="">Selecione um produto</option>
+                  {[...data.products].sort((a,b)=>a.name.localeCompare(b.name,'pt-BR')).map(product=><option key={product.id} value={product.id}>{product.name}</option>)}
+                </select>
+              </label>
+              {productSalesFilter&&<button type="button" className="secondary" onClick={()=>setProductSalesFilter('')}>Limpar filtro</button>}
+            </div>
+            {productSalesFilter&&(()=>{
+              const matching=orders.flatMap(order=>{
+                const lineSubtotal=order.items.reduce((sum,item)=>sum+Math.max(0,Number(item.unitPrice)||0)*Math.max(0,Number(item.quantity)||0),0)
+                const recordedSubtotal=Number.isFinite(Number(order.subtotal))?Number(order.subtotal):lineSubtotal
+                const discount=Math.max(0,Number(order.discount)||Math.max(0,lineSubtotal-recordedSubtotal))
+                return order.items.filter(item=>item.productId===productSalesFilter).map(item=>{
+                  const quantity=Math.max(0,Number(item.quantity)||0)
+                  const gross=Math.max(0,Number(item.unitPrice)||0)*quantity
+                  const allocatedDiscount=lineSubtotal>0?discount*(gross/lineSubtotal):0
+                  return {order,item,quantity,revenue:Math.max(0,gross-allocatedDiscount)}
+                })
+              })
+              const quantity=matching.reduce((sum,row)=>sum+row.quantity,0)
+              const revenue=matching.reduce((sum,row)=>sum+row.revenue,0)
+              return <><div className="stats-grid"><Stat icon={<ShoppingCart/>} label="Vendas encontradas" value={String(matching.length)} hint="Pedidos válidos no período"/><Stat icon={<Package/>} label="Unidades vendidas" value={String(quantity)} hint="Quantidade deste produto"/><Stat icon={<Wallet/>} label="Venda líquida do produto" value={money(revenue)} hint="Desconto rateado proporcionalmente"/></div>
+                {matching.length?<div className="table-wrap"><table><thead><tr><th>Venda / Cliente</th><th>Data</th><th>Vendedor</th><th>Quantidade</th><th>Preço unitário</th><th>Valor líquido</th><th>Pagamento</th><th>Entrega</th></tr></thead><tbody>
+                  {matching.map(({order,item,quantity,revenue})=><tr key={`${order.id}-${item.productId}`}><td><b>{order.customer||'Cliente não informado'}</b><small>#{order.id.slice(0,8)}</small></td><td>{new Date(order.createdAt).toLocaleDateString('pt-BR')}</td><td>{order.seller}</td><td>{quantity}</td><td>{money(item.unitPrice)}</td><td><b>{money(revenue)}</b></td><td>{order.paymentStatus}</td><td>{order.deliveryStatus}</td></tr>)}
+                </tbody></table></div>:<Empty text="Nenhuma venda deste produto encontrada no período selecionado."/>}
+              </>
+            })()}
+            {!productSalesFilter&&<Empty text="Escolha um produto para visualizar as vendas relacionadas."/>}
+          </div>
           <details className="report-collapsible"><summary><span><b>Resumo por forma de pagamento e funcionário</b><small>Recebimentos e vendas agrupados</small></span><span className="collapse-action">Ver detalhes</span></summary>
           <div className="grid-two report-grids">
             <div className="panel"><div className="panel-title"><div><h2>Recebimentos por forma de pagamento</h2><p>Valores registrados no período</p></div></div>
